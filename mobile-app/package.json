@@ -48,7 +48,7 @@
     "expo-system-ui": "~58.0.7",
     "expo-web-browser": "~58.0.8",
     "mapbox-gl": "^2.15.0",
-    "react": "19.3.0",
+    "react": "19.3.1",
     "react-dom": "19.3.0",
     "react-native": "0.88.1",
     "react-native-gesture-handler": "~3.3.0",
@@ -64,7 +64,7 @@
   },
   "devDependencies": {
     "@types/d3-geo": "^3.1.1",
-    "@types/react": "~19.3.0",
+    "@types/react": "~19.3.3",
     "@types/topojson-client": "^3.1.5",
     "babel-preset-expo": "~58.0.25",
     "eslint": "^9.25.0",
