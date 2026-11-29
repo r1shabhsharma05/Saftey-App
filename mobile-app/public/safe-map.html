@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="referrer" content="strict-origin-when-cross-origin" />
+<title>SafeLife — Safe Map 3D</title>
+<link
+  rel="stylesheet"
+  href="https://unpkg.com/maplibre-gl@5.7.0/dist/maplibre-gl.css"
+  integrity="sha384-gNYNsUmuZqDYiT3gbirWTV5K7rt71RoveS/yXAaU09d4ZUmeDVTD3XoqB6uJAIFR"
+  crossorigin="anonymous"
+  referrerpolicy="no-referrer"
+/>
+<style>
+  :root {
+    --bg: #0c0c1d;
+    --surface: rgba(16, 16, 34, 0.88);
+    --border: rgba(255, 255, 255, 0.12);
+    --text: #f4f6fb;
+    --dim: rgba(244, 246, 251, 0.62);
+    --cyan: #22d3ee;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; color: var(--text); }
+  #map { position: fixed; inset: 0; }
+  .overlay { position: fixed; z-index: 10; }
+  .topbar {
+    top: max(12px, env(safe-area-inset-top));
+    left: 12px; right: 12px;
+    display: flex; align-items: center; justify-content: space-between;
+    pointer-events: none;
+  }
+  .brand {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 10px 14px;
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  }
+  .brand b { font-size: 14px; letter-spacing: 0.12em; }
+  .brand span { display: block; font-size: 11px; color: var(--dim); margin-top: 2px; }
+  .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #22c55e; margin-right: 6px; vertical-align: 1px; }
+  .card {
+    left: 12px; right: 12px; bottom: max(12px, env(safe-area-inset-bottom));
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 16px; padding: 14px 16px;
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  }
+  .card .eyebrow { font-size: 10px; letter-spacing: 0.14em; color: var(--cyan); font-weight: 700; text-transform: uppercase; }
+  .card h2 { margin: 4px 0 2px; font-size: 17px; }
+  .card p { margin: 0; font-size: 13px; color: var(--dim); }
+  .card .row { display: flex; gap: 8px; margin-top: 12px; }
+  .btn {
+    flex: 1; text-align: center; text-decoration: none;
+    background: linear-gradient(135deg, #4a9eff, #22d3ee);
+    color: #06121f; font-weight: 700; font-size: 14px;
+    border-radius: 12px; padding: 11px 0; border: 0;
+  }
+  .btn.ghost { background: rgba(255,255,255,0.08); color: var(--text); border: 1px solid var(--border); }
+  .legend {
+    right: 12px; top: 76px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 10px 12px; font-size: 11px;
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  }
+  .legend div { display: flex; align-items: center; gap: 7px; margin: 3px 0; color: var(--dim); }
+  .legend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  #loading, #error {
+    position: fixed; inset: 0; z-index: 20;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: var(--bg); text-align: center; padding: 24px;
+  }
+  #error { display: none; }
+  .spinner { width: 40px; height: 40px; border: 3px solid rgba(255,255,255,0.15); border-top-color: var(--cyan); border-radius: 50%; animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #loading p, #error p { color: var(--dim); font-size: 14px; max-width: 320px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="map" aria-label="3D safe places map"></div>
+
+<div class="overlay topbar">
+  <div class="brand"><b>SAFE MAP 3D</b><span><span class="live-dot"></span><span id="status">Loading map…</span></span></div>
+</div>
+
+<div class="overlay legend" id="legend">
+  <div><i style="background:#3b82f6"></i>Police</div>
+  <div><i style="background:#ef4444"></i>Hospital</div>
+  <div><i style="background:#f59e0b"></i>Crowded place</div>
+  <div><i style="background:#22c55e"></i>University</div>
+  <div><i style="background:#a855f7"></i>Hostel</div>
+</div>
+
+<div class="overlay card hidden" id="safeCard">
+  <div class="eyebrow">Nearest safe place</div>
+  <h2 id="safeName">—</h2>
+  <p id="safeMeta">—</p>
+  <div class="row">
+    <a class="btn" id="navBtn" href="#" target="_blank" rel="noopener">Navigate →</a>
+    <button class="btn ghost" id="routeBtn" type="button">Show route</button>
+  </div>
+</div>
+
+<div id="loading"><div class="spinner"></div><p>Loading 3D map…</p></div>
+<div id="error"><h2>Map failed to load</h2><p id="errorMsg">Check your connection and try again.</p></div>
+
+<script
+  defer
+  src="https://unpkg.com/maplibre-gl@5.7.0/dist/maplibre-gl.js"
+  integrity="sha384-Blts4zGbI8Hh/NvhcxTYsF2uLBbYIwHXEhPMxN3XpadJCDgstyLfJA3opgmkfBOc"
+  crossorigin="anonymous"
+  referrerpolicy="no-referrer"
+></script>
+<script
+  defer
+  src="https://unpkg.com/deck.gl@9.1.0/dist.min.js"
+  integrity="sha384-oIYq6WIbUAkLh+G5kXdkvUvEg5SUHM2mwKW7lvZqD48w0Z72htHrbtMkwJaAqd12"
+  crossorigin="anonymous"
+  referrerpolicy="no-referrer"
+></script>
+<script>
+(function () {
+  'use strict';
+
+  var CATEGORY_COLORS = {
+    police: [59, 130, 246],
+    hospital: [239, 68, 68],
+    crowd: [245, 158, 11],
+    university: [34, 197, 94],
+    hostel: [168, 85, 247],
+    other: [100, 116, 139]
+  };
+  var CATEGORY_LABELS = {
+    police: 'Police station', hospital: 'Hospital / clinic', crowd: 'Crowded place',
+    university: 'University', hostel: 'Hostel', other: 'Safe place'
+  };
+  var DEFAULT_CENTER = { lat: 28.6139, lng: 77.2090 }; // New Delhi (fallback only)
+
+  function showError(msg) {
+    document.getElementById('loading').classList.add('hidden');
+    document.getElementById('error').style.display = 'flex';
+    document.getElementById('errorMsg').textContent = msg;
+  }
+
+  function haversine(lat1, lon1, lat2, lon2) {
+    var R = 6371e3, p1 = lat1 * Math.PI / 180, p2 = lat2 * Math.PI / 180;
+    var dp = (lat2 - lat1) * Math.PI / 180, dl = (lon2 - lon1) * Math.PI / 180;
+    var a = Math.sin(dp / 2) * Math.sin(dp / 2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function fmtDistance(m) {
+    return m >= 1000 ? (m / 1000).toFixed(1) + ' km' : Math.round(m) + ' m';
+  }
+
+  // --- Data: WebView-injected > URL params > Overpass fetch ---
+  function readInput() {
+    var injected = window.SAFELIFE_DATA || null;
+    if (injected && injected.lat && injected.lng) return injected;
+    try {
+      var q = new URLSearchParams(location.search);
+      var lat = parseFloat(q.get('lat')), lng = parseFloat(q.get('lng'));
+      if (isFinite(lat) && isFinite(lng)) {
+        var places = null;
+        if (q.get('places')) places = JSON.parse(decodeURIComponent(q.get('places')));
+        return { lat: lat, lng: lng, places: places };
+      }
+    } catch (e) { /* fall through */ }
+    return { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng, places: null };
+  }
+
+  function fetchOverpass(lat, lng) {
+    var query = '[out:json];(nwr["amenity"="police"](around:50000,' + lat + ',' + lng + ');'
+      + 'nwr["amenity"~"hospital|clinic|mall|cafe|bank|pharmacy|university|college"](around:10000,' + lat + ',' + lng + ');'
+      + 'nwr["tourism"~"hostel|hotel"](around:10000,' + lat + ',' + lng + ');'
+      + 'nwr["shop"~"mall|supermarket|department_store"](around:10000,' + lat + ',' + lng + '););out center;';
+    return fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(query))
+      .then(function (r) { if (!r.ok) throw new Error('Overpass ' + r.status); return r.json(); })
+      .then(function (data) {
+        return (data.elements || []).map(function (el) {
+          var amenity = (el.tags && el.tags.amenity) || '';
+          var tourism = (el.tags && el.tags.tourism) || '';
+          var shop = (el.tags && el.tags.shop) || '';
+          var name = ((el.tags && el.tags.name) || '').toLowerCase();
+          var category = 'other';
+          if (amenity.indexOf('police') !== -1) category = 'police';
+          else if (amenity.indexOf('university') !== -1 || amenity.indexOf('college') !== -1) category = 'university';
+          else if (amenity.indexOf('hospital') !== -1 || amenity.indexOf('clinic') !== -1) category = 'hospital';
+          else if (tourism.indexOf('hostel') !== -1 || name.indexOf('hostel') !== -1) category = 'hostel';
+          else if (amenity.indexOf('mall') !== -1 || amenity.indexOf('cafe') !== -1 || shop !== '') category = 'crowd';
+          return {
+            id: el.id, lat: el.lat || (el.center && el.center.lat), lng: el.lon || (el.center && el.center.lon),
+            name: (el.tags && el.tags.name) || category.toUpperCase(), category: category
+          };
+        }).filter(function (p) { return p.lat && p.lng; });
+      });
+  }
+
+  function fetchRoute(fromLat, fromLng, toLat, toLng) {
+    var url = 'https://router.project-osrm.org/route/v1/foot/'
+      + fromLng + ',' + fromLat + ';' + toLng + ',' + toLat
+      + '?overview=full&geometries=geojson';
+    return fetch(url)
+      .then(function (r) { if (!r.ok) throw new Error('OSRM ' + r.status); return r.json(); })
+      .then(function (data) {
+        if (data.routes && data.routes[0]) return data.routes[0];
+        throw new Error('No route');
+      });
+  }
+
+  function init() {
+    if (typeof maplibregl === 'undefined' || typeof deck === 'undefined') {
+      showError('Map libraries failed to load. Check your connection and try again.');
+      return;
+    }
+
+    var input = readInput();
+    var userLat = input.lat, userLng = input.lng;
+
+    var map = new maplibregl.Map({
+      container: 'map',
+      style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      center: [userLng, userLat],
+      zoom: 15,
+      pitch: 60,
+      bearing: 0,
+      attributionControl: false
+    });
+    map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
+    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
+
+    // 3D buildings from the basemap's Protomaps source (best effort).
+    map.on('style.load', function () {
+      try {
+        map.addLayer({
+          id: '3d-buildings', source: 'protomaps', 'source-layer': 'buildings',
+          type: 'fill-extrusion', minzoom: 14,
+          paint: {
+            'fill-extrusion-color': '#1c2436',
+            'fill-extrusion-height': ['get', 'render_height'],
+            'fill-extrusion-base': 0,
+            'fill-extrusion-opacity': 0.9
+          }
+        }, 'building-top');
+      } catch (e) { /* basemap has no usable building source; deck columns still give 3D */ }
+    });
+
+    var overlay = new deck.MapboxOverlay({ interleaved: true, layers: [] });
+    map.addControl(overlay);
+
+    var state = { places: [], nearest: null, route: null, showRoute: true, pulse: 0 };
+
+    function renderLayers() {
+      var layers = [];
+      // User location — pulsing dot
+      layers.push(new deck.ScatterplotLayer({
+        id: 'user-pulse', data: [{ position: [userLng, userLat] }],
+        getPosition: function (d) { return d.position; },
+        getRadius: 30 + state.pulse * 55, getFillColor: [34, 211, 238, 60],
+        radiusUnits: 'meters', pickable: false
+      }));
+      layers.push(new deck.ScatterplotLayer({
+        id: 'user', data: [{ position: [userLng, userLat] }],
+        getPosition: function (d) { return d.position; },
+        getRadius: 14, getFillColor: [34, 211, 238], getLineColor: [255, 255, 255],
+        lineWidthMinPixels: 2, radiusUnits: 'meters', pickable: false
+      }));
+      // Safe places as 3D columns
+      layers.push(new deck.ColumnLayer({
+        id: 'places', data: state.places,
+        getPosition: function (d) { return [d.lng, d.lat]; },
+        getElevation: function (d) { return d.category === 'police' ? 320 : 200; },
+        getFillColor: function (d) { return CATEGORY_COLORS[d.category] || CATEGORY_COLORS.other; },
+        radius: 55, elevationScale: 1, extruded: true, pickable: true,
+        onClick: function (info) { if (info.object) selectPlace(info.object); }
+      }));
+      // Place name labels
+      layers.push(new deck.TextLayer({
+        id: 'labels', data: state.places,
+        getPosition: function (d) { return [d.lng, d.lat]; },
+        getText: function (d) { return d.name; },
+        getSize: 13, getColor: [244, 246, 251], getPixelOffset: [0, -28],
+        fontFamily: 'system-ui, sans-serif', characterSet: 'auto', pickable: false
+      }));
+      // Route line to nearest safe place
+      if (state.showRoute && state.route) {
+        layers.push(new deck.PathLayer({
+          id: 'route', data: [{ path: state.route.geometry.coordinates }],
+          getPath: function (d) { return d.path; },
+          getColor: [34, 211, 238], getWidth: 6, widthMinPixels: 4,
+          rounded: true, pickable: false
+        }));
+      }
+      overlay.setProps({ layers: layers });
+    }
+
+    function selectPlace(place) {
+      state.nearest = place;
+      var dist = haversine(userLat, userLng, place.lat, place.lng);
+      var mins = Math.max(1, Math.round(dist / 80)); // ~80 m/min walking
+      document.getElementById('safeName').textContent = place.name;
+      document.getElementById('safeMeta').textContent =
+        (CATEGORY_LABELS[place.category] || 'Safe place') + ' · ' + fmtDistance(dist) + ' away · ~' + mins + ' min walk';
+      document.getElementById('navBtn').href =
+        'https://www.google.com/maps/dir/?api=1&destination=' + place.lat + ',' + place.lng;
+      document.getElementById('safeCard').classList.remove('hidden');
+      document.getElementById('status').textContent = state.places.length + ' safe places nearby';
+    }
+
+    function loadRoute(place) {
+      return fetchRoute(userLat, userLng, place.lat, place.lng)
+        .then(function (route) { state.route = route; renderLayers(); })
+        .catch(function () {
+          state.route = { geometry: { coordinates: [[userLng, userLat], [place.lng, place.lat]] } };
+          renderLayers();
+        });
+    }
+
+    // Pulse animation for the user dot
+    (function animate() {
+      state.pulse = (Date.now() % 2000) / 2000;
+      renderLayers();
+      requestAnimationFrame(animate);
+    })();
+
+    function applyPlaces(places) {
+      state.places = places;
+      if (!places.length) {
+        document.getElementById('status').textContent = 'No safe places found nearby';
+        document.getElementById('loading').classList.add('hidden');
+        renderLayers();
+        return;
+      }
+      var ranked = places.slice().sort(function (a, b) {
+        return haversine(userLat, userLng, a.lat, a.lng) - haversine(userLat, userLng, b.lat, b.lng);
+      });
+      document.getElementById('loading').classList.add('hidden');
+      selectPlace(ranked[0]);
+      loadRoute(ranked[0]);
+      renderLayers();
+    }
+
+    document.getElementById('routeBtn').addEventListener('click', function () {
+      state.showRoute = !state.showRoute;
+      this.textContent = state.showRoute ? 'Hide route' : 'Show route';
+      renderLayers();
+    });
+
+    // Let the host app (WebView) push fresh data
+    window.addEventListener('message', function (e) {
+      try {
+        var d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+        if (d && d.lat && d.lng) {
+          userLat = d.lat; userLng = d.lng;
+          map.flyTo({ center: [userLng, userLat], zoom: 15 });
+          if (d.places) applyPlaces(d.places);
+        }
+      } catch (err) { /* ignore malformed messages */ }
+    });
+
+    if (input.places && input.places.length) {
+      applyPlaces(input.places);
+    } else {
+      fetchOverpass(userLat, userLng)
+        .then(applyPlaces)
+        .catch(function () {
+          showError('Could not load safe places. Check your connection and try again.');
+        });
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
+</script>
+</body>
+</html>

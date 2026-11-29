@@ -1,68 +1,103 @@
 import { Tabs } from 'expo-router';
 import React from 'react';
-import { Ionicons } from '@expo/vector-icons';
+import { StyleSheet, View } from 'react-native';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { Theme } from '@/constants/theme';
-import SpotlightTabBar from '@/components/SpotlightTabBar';
 
 /**
- * Spotlight tab bar — the @coding.stella floating tab menu ported to
- * React Native (see components/SpotlightTabBar.tsx). Same 3 routes;
- * labels are sentence-case single words, icons are filled when focused
- * (HIG tab-bars.md). One icon set (Ionicons) for the whole dashboard.
+ * Floating glass tab bar — the 2026 premium pattern:
+ * detached pill, hairline border, cyan glow, active icon in a tinted orb.
  */
 export default function TabLayout() {
   return (
     <Tabs
-      tabBar={(props) => <SpotlightTabBar {...props} />}
       screenOptions={{
-        tabBarActiveTintColor: Theme.colors.primaryText,
+        tabBarActiveTintColor: Theme.colors.primary,
         tabBarInactiveTintColor: Theme.colors.onSurfaceVariant,
         headerShown: false,
-        // Mount each tab only on first focus: the contacts/profile
-        // screens (and their data fetches) must not slow the first
-        // paint of the Guardian tab after login.
-        lazy: true,
+        tabBarStyle: styles.bar,
+        tabBarLabelStyle: styles.label,
+        tabBarIconStyle: styles.icon,
       }}
     >
       <Tabs.Screen
         name="index"
         options={{
-          title: 'Guardian',
+          title: 'GUARDIAN',
           tabBarIcon: ({ color, focused }) => (
-            <Ionicons
-              name={focused ? 'shield-checkmark' : 'shield-checkmark-outline'}
-              size={22}
-              color={typeof color === 'string' ? color : focused ? Theme.colors.primaryText : Theme.colors.onSurfaceVariant}
-            />
+            <View style={[styles.iconOrb, focused && styles.iconOrbActive]}>
+              <MaterialCommunityIcons
+                name={focused ? 'shield-check' : 'shield-check-outline'}
+                size={23}
+                color={color}
+              />
+            </View>
           ),
         }}
       />
       <Tabs.Screen
-        name="contacts"
+        name="map"
         options={{
-          title: 'Contacts',
+          title: 'MAP',
           tabBarIcon: ({ color, focused }) => (
-            <Ionicons
-              name={focused ? 'people' : 'people-outline'}
-              size={22}
-              color={typeof color === 'string' ? color : focused ? Theme.colors.primaryText : Theme.colors.onSurfaceVariant}
-            />
+            <View style={[styles.iconOrb, focused && styles.iconOrbActive]}>
+              <Ionicons name={focused ? 'map' : 'map-outline'} size={23} color={color} />
+            </View>
           ),
         }}
       />
       <Tabs.Screen
         name="explore"
         options={{
-          title: 'Profile',
+          title: 'PROFILE',
           tabBarIcon: ({ color, focused }) => (
-            <Ionicons
-              name={focused ? 'person' : 'person-outline'}
-              size={22}
-              color={typeof color === 'string' ? color : focused ? Theme.colors.primaryText : Theme.colors.onSurfaceVariant}
-            />
+            <View style={[styles.iconOrb, focused && styles.iconOrbActive]}>
+              <Ionicons name={focused ? 'person' : 'person-outline'} size={23} color={color} />
+            </View>
           ),
         }}
       />
     </Tabs>
   );
 }
+
+const styles = StyleSheet.create({
+  bar: {
+    position: 'absolute',
+    left: 22,
+    right: 22,
+    bottom: 26,
+    height: 78,
+    borderRadius: 26,
+    backgroundColor: 'rgba(20, 20, 38, 0.88)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.10)',
+    borderTopWidth: 1,
+    elevation: 14,
+    shadowColor: Theme.colors.primaryContainer,
+    shadowOpacity: 0.22,
+    shadowRadius: 24,
+    shadowOffset: { width: 0, height: 8 },
+    paddingTop: 8,
+  },
+  label: {
+    fontFamily: Theme.fonts.label,
+    fontSize: 9,
+    fontWeight: 'bold',
+    letterSpacing: 1.5,
+    marginBottom: 10,
+  },
+  icon: { marginTop: 6 },
+  iconOrb: {
+    width: 44,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  iconOrbActive: {
+    backgroundColor: 'rgba(0, 227, 253, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(0, 227, 253, 0.25)',
+  },
+});
