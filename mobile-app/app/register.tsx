@@ -17,19 +17,18 @@ import { supabase } from '../utils/supabase';
 import { showAppDialog } from '../utils/dialog';
 import { ensureProfile, friendlyAuthError } from '../utils/auth';
 import { getBackendUrl } from '../utils/backendUrl';
-import { checkLoginPrecheck, completeSignup, requestSignupCode, submitProfileDob, verifySignupCode } from '../utils/phoneAuth';
+import { checkLoginPrecheck, submitProfileDob } from '../utils/phoneAuth';
 import { validateDateOfBirth } from '../utils/dob';
 import { DEFAULT_COUNTRY, nationalDigitsValid, toE164, type CountryOption } from '../utils/phone';
 import { PRIVACY_URL, TERMS_URL } from '../constants/legal';
+import { phoneToAuthEmail } from '../utils/phoneAuthEmail';
 import GlobeWireframe from '../components/GlobeWireframe';
-import OtpCubes, { type OtpPhase } from '../components/OtpCubes';
 import AuthInput from '../components/auth/Input';
 import AuthButton from '../components/auth/Button';
 import CountryPicker from '../components/auth/CountryPicker';
 import SocialButton, { OrDivider } from '../components/auth/SocialButton';
 import { signInWithGoogle } from '../utils/googleAuth';
 import { setDobBackfillInProgress, refreshSessionWithDob } from '../utils/dobGate';
-import TurnstileWidget from '../components/TurnstileWidget';
 import { AuthTheme } from '../constants/auth-theme';
 
 const BACKEND_URL = getBackendUrl();
@@ -40,15 +39,12 @@ const BACKEND_URL = getBackendUrl();
  * the Sign in / Create account toggle, white Google button, and
  * the white submit button.
  *
- * Signup is phone-OTP verified: the Supabase account is created
- * ONLY after the code sent to the mobile number verifies —
- * request-code → V4 OTP screen → verify (proof token) →
- * signup/complete → signInWithPassword → dashboard. The client
- * never calls supabase.auth.signUp directly: the proof token binds
- * the verified phone to the account creation server-side.
- * Email confirmation is OFF (Supabase mailer_autoconfirm), so
- * signIn returns a session immediately; there is no verify-email
- * step anywhere in this flow.
+ * Signup is direct — no OTP, no SMS code. The account is created
+ * straight in Supabase under the synthetic phone email
+ * (utils/phoneAuthEmail), with the real email kept in metadata
+ * (contact_email) for contact. Email confirmation is OFF
+ * (Supabase mailer_autoconfirm), so signIn returns a session
+ * immediately; there is no verify-email step anywhere in this flow.
  */
 export default function RegisterScreen() {
   const router = useRouter();
@@ -65,18 +61,6 @@ export default function RegisterScreen() {
   const [dateOfBirth, setDateOfBirth] = useState('');
   const [loading, setLoading] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
-
-  // OTP stage: the digits live inside OtpCubes; the parent only
-  // holds the phase, the same way guardian.tsx wires it.
-  const [stage, setStage] = useState<'form' | 'otp'>('form');
-  const [otpPhase, setOtpPhase] = useState<OtpPhase>('idle');
-  const [otpError, setOtpError] = useState<string | null>(null);
-  const [otpNonce, setOtpNonce] = useState(0);
-  const [otpBusy, setOtpBusy] = useState(false);
-
-  // Turnstile bot-check token (6.3): see login.tsx — same widget,
-  // same plumbing; passed to the signup OTP request-code calls.
-  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
 
   const handleGoogle = async () => {
     // In-flight guard: rapid taps used to stack multiple auth browser
@@ -162,6 +146,12 @@ export default function RegisterScreen() {
     }
   };
 
+  // Direct sign-up: no OTP, no SMS code. The account is created
+  // straight in Supabase under the synthetic phone email
+  // (utils/phoneAuthEmail) — email confirmation is OFF
+  // (mailer_autoconfirm), so signUp returns a session at once.
+  // The real email is stored in metadata (contact_email) and in
+  // the profiles row for contact; it is never the auth identity.
   const handleRegister = async () => {
     const cleanEmail = email.trim().toLowerCase();
     const cleanFirst = firstName.trim();
@@ -195,203 +185,68 @@ export default function RegisterScreen() {
       showAppDialog('Weak Password', 'Password must be at least 6 characters long.');
       return;
     }
-    // H15: age gate runs BEFORE any signup attempt — no code is
-    // requested and no account is created for an under-13 user.
+    // H15: age gate runs BEFORE any signup attempt — no account is
+    // created for an under-13 user.
     const dob = validateDateOfBirth(dateOfBirth);
     if (!dob.ok) {
       showAppDialog('Age Requirement', dob.error);
       return;
     }
 
-    // Step 1: SMS the code to the mobile number, in E.164 with the
-    // explicitly selected country code. No Supabase account is
-    // created yet — that waits for the verified code + proof token.
+    const e164Phone = toE164(country.dial, cleanPhone);
+    const authEmail = phoneToAuthEmail(e164Phone);
     setLoading(true);
     try {
-      const res = await requestSignupCode(BACKEND_URL, toE164(country.dial, cleanPhone), turnstileToken ?? undefined);
-      if (!res.reached) {
-        showAppDialog(
-          'No Connection',
-          res.failure === 'timeout'
-            ? 'The request timed out — the SafeLife servers took too long to answer. Check your connection and try again.'
-            : 'Could not reach the SafeLife servers. Check your internet and try again.'
-        );
-        return;
-      }
-      if (!res.success) {
-        showAppDialog(
-          'Code Not Sent',
-          res.reason === 'channel-not-configured'
-            ? 'SMS is not configured yet. Please try again later.'
-            : res.error || 'The code could not be sent. Please try again.'
-        );
-        return;
-      }
-      setOtpPhase('idle');
-      setOtpError(null);
-      setStage('otp');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // Step 3: spend the verify proof at signup/complete (the server
-  // creates the account bound to the verified phone), then sign in
-  // with the password. minDelayMs keeps the success animation
-  // visible: the account is created IN PARALLEL with the animation
-  // (total wait is the longer of the two, not their sum).
-  const finishSignUp = async (proof: string, minDelayMs = 0) => {
-    const startedAt = Date.now();
-    const cleanEmail = email.trim().toLowerCase();
-    const e164Phone = toE164(country.dial, phone.trim());
-    // H15: re-validate the DOB at completion so a stale form state
-    // can never send an unchecked value to signup/complete.
-    const dobCheck = validateDateOfBirth(dateOfBirth);
-    if (!dobCheck.ok) {
-      showAppDialog('Age Requirement', dobCheck.error);
-      setStage('form');
-      setOtpPhase('idle');
-      return;
-    }
-    try {
-      const completed = await completeSignup(BACKEND_URL, {
-        proof,
-        email: cleanEmail,
+      const { data, error } = await supabase.auth.signUp({
+        email: authEmail,
         password,
-        name: `${firstName.trim()} ${lastName.trim()}`.trim(),
-        phone: e164Phone,
-        dateOfBirth: dobCheck.iso,
-      });
-      if (!completed.reached) {
-        showAppDialog(
-          'No Connection',
-          'Could not reach the SafeLife servers. Check your internet and try again.'
-        );
-        setStage('form');
-        setOtpPhase('idle');
-        return;
-      }
-      if (!completed.success) {
-        showAppDialog('Sign Up Failed', 'Could not create the account. Please try again.');
-        setStage('form');
-        setOtpPhase('idle');
-        return;
-      }
-      // (2.4) Same per-email precheck as login.tsx: the account was
-      // just created, so a 429 here means the email is being hammered
-      // — do NOT attempt sign-in. Fail-open on precheck network error.
-      const precheck = await checkLoginPrecheck(BACKEND_URL, cleanEmail);
-      if (!precheck.allowed) {
-        showAppDialog(
-          'Too Many Attempts',
-          precheck.retryAfterSeconds
-            ? `Too many login attempts for this account. Try again in ${precheck.retryAfterSeconds} seconds.`
-            : 'Too many login attempts for this account. Try again later.'
-        );
-        setStage('form');
-        setOtpPhase('idle');
-        return;
-      }
-      const { data, error } = await supabase.auth.signInWithPassword({
-        email: cleanEmail,
-        password,
+        options: {
+          data: {
+            first_name: cleanFirst,
+            last_name: lastName.trim(),
+            phone: e164Phone,
+            contact_email: cleanEmail,
+            date_of_birth: dob.iso,
+          },
+        },
       });
       if (error) {
         showAppDialog('Sign Up Failed', friendlyAuthError(error));
-        setStage('form');
-        setOtpPhase('idle');
         return;
       }
-      if (data.session && data.user) {
-        await ensureProfile(data.user);
-        const elapsed = Date.now() - startedAt;
-        if (minDelayMs > elapsed) {
-          await new Promise((r) => setTimeout(r, minDelayMs - elapsed));
+      let user = data.user;
+      // Autoconfirm is on, so a session is expected at once. If it
+      // is missing, try a direct sign-in once before giving up.
+      if (!data.session || !user) {
+        const precheck = await checkLoginPrecheck(BACKEND_URL, authEmail);
+        if (!precheck.allowed) {
+          showAppDialog(
+            'Too Many Attempts',
+            precheck.retryAfterSeconds
+              ? `Too many login attempts for this account. Try again in ${precheck.retryAfterSeconds} seconds.`
+              : 'Too many login attempts for this account. Try again later.'
+          );
+          return;
         }
-        router.replace('/(tabs)');
-      } else {
-        // Email confirmation is off, so a session is expected — never
-        // fail silently if it does not arrive.
-        showAppDialog(
-          'Sign Up Incomplete',
-          'Your number verified, but sign-in did not finish. Please try logging in.'
-        );
-        setStage('form');
-        setOtpPhase('idle');
+        const res = await supabase.auth.signInWithPassword({
+          email: authEmail,
+          password,
+        });
+        if (res.error || !res.data.session || !res.data.user) {
+          showAppDialog(
+            'Sign Up Incomplete',
+            'Your account was created but sign-in did not finish. Please try logging in.'
+          );
+          return;
+        }
+        user = res.data.user;
       }
+      await ensureProfile(user);
+      router.replace('/(tabs)');
     } catch (e: any) {
       showAppDialog('Sign Up Failed', friendlyAuthError(e));
-      setStage('form');
-      setOtpPhase('idle');
-    }
-  };
-
-  // OTP V4: the 6 digits arrive complete from OtpCubes; verification
-  // is ONLY the server endpoint — no local comparison, no demo code.
-  // On success the cube animation plays AND the Supabase account is
-  // created at the same time (finishSignUp(2200) waits out the
-  // animation only if sign-up finished first).
-  const handleCodeComplete = async (submitted: string) => {
-    if (!/^\d{6}$/.test(submitted)) return;
-    setOtpPhase('verifying');
-    setOtpError(null);
-    setOtpBusy(true);
-    try {
-      const res = await verifySignupCode(BACKEND_URL, toE164(country.dial, phone.trim()), submitted);
-      if (!res.reached) {
-        showAppDialog(
-          'No Connection',
-          res.failure === 'timeout'
-            ? 'The request timed out — the SafeLife servers took too long to answer. Your code may still be unused; try again.'
-            : 'Could not reach the SafeLife servers. Check your internet and try again.'
-        );
-        setOtpPhase('idle');
-        setOtpNonce((n) => n + 1);
-        return;
-      }
-      if (!res.success) {
-        setOtpError(res.error || 'That code isn’t right. Please try again.');
-        setOtpPhase('error');
-        return;
-      }
-      if (!res.proof) {
-        // Verify passed but no proof came back: the account cannot be
-        // created bound to this phone — never fall back to a direct
-        // signUp without proof.
-        showAppDialog('Sign Up Failed', 'Verification did not return a proof. Please request a new code.');
-        setStage('form');
-        setOtpPhase('idle');
-        return;
-      }
-      setOtpPhase('success');
-      void finishSignUp(res.proof, 2200);
     } finally {
-      setOtpBusy(false);
-    }
-  };
-
-  // OtpCubes calls this after its error animation played out: the
-  // cubes spring back, the boxes clear, entry starts over.
-  const handleOtpReset = () => {
-    setOtpPhase('idle');
-    setOtpError(null);
-    setOtpNonce((n) => n + 1);
-  };
-
-  const handleResend = async () => {
-    setOtpBusy(true);
-    try {
-      const res = await requestSignupCode(BACKEND_URL, toE164(country.dial, phone.trim()), turnstileToken ?? undefined);
-      if (!res.reached || !res.success) {
-        showAppDialog(
-          'Code Not Sent',
-          res.reason === 'channel-not-configured'
-            ? 'SMS is not configured yet. Please try again later.'
-            : res.error || 'The code could not be sent. Please try again.'
-        );
-      }
-    } finally {
-      setOtpBusy(false);
+      setLoading(false);
     }
   };
 
@@ -414,7 +269,7 @@ export default function RegisterScreen() {
           <Animated.View entering={FadeInUp.delay(100).duration(500)}>
             <Text style={styles.headline}>Create your account</Text>
             <Text style={styles.sub}>
-              Join the guardian network — we&apos;ll verify your mobile number.
+              Join the guardian network — one account, one tap to safety.
             </Text>
           </Animated.View>
 
@@ -432,124 +287,86 @@ export default function RegisterScreen() {
               </Pressable>
             </View>
 
-            {stage === 'form' ? (
-              <>
-                <SocialButton provider="google" onPress={handleGoogle} variant="light" />
+            <SocialButton provider="google" onPress={handleGoogle} variant="light" />
 
-                <OrDivider label="or continue with mobile" />
+            <OrDivider label="or continue with mobile" />
 
-                <View style={styles.row}>
-                  <View style={styles.half}>
-                    <AuthInput
-                      icon="account-outline"
-                      placeholder="First name"
-                      value={firstName}
-                      onChangeText={setFirstName}
-                    />
-                  </View>
-                  <View style={styles.half}>
-                    <AuthInput
-                      icon="account-outline"
-                      placeholder="Last name"
-                      value={lastName}
-                      onChangeText={setLastName}
-                    />
-                  </View>
-                </View>
-
-                <View style={styles.phoneRow}>
-                  <CountryPicker value={country} onChange={setCountry} />
-                  <View style={styles.phoneInput}>
-                    <AuthInput
-                      icon="phone-outline"
-                      placeholder="Phone number"
-                      value={phone}
-                      onChangeText={setPhone}
-                      keyboardType="phone-pad"
-                    />
-                  </View>
-                </View>
+            <View style={styles.row}>
+              <View style={styles.half}>
                 <AuthInput
-                  icon="email-outline"
-                  placeholder="Email address"
-                  value={email}
-                  onChangeText={setEmail}
-                  keyboardType="email-address"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  containerStyle={styles.fieldGap}
+                  icon="account-outline"
+                  placeholder="First name"
+                  value={firstName}
+                  onChangeText={setFirstName}
                 />
+              </View>
+              <View style={styles.half}>
                 <AuthInput
-                  icon="lock-outline"
-                  placeholder="Set a password"
-                  value={password}
-                  onChangeText={setPassword}
-                  secureTextEntry
-                  secureToggle
-                  containerStyle={styles.fieldGap}
+                  icon="account-outline"
+                  placeholder="Last name"
+                  value={lastName}
+                  onChangeText={setLastName}
                 />
+              </View>
+            </View>
+
+            <View style={styles.phoneRow}>
+              <CountryPicker value={country} onChange={setCountry} />
+              <View style={styles.phoneInput}>
                 <AuthInput
-                  icon="calendar-outline"
-                  placeholder="Date of birth (YYYY-MM-DD)"
-                  value={dateOfBirth}
-                  onChangeText={setDateOfBirth}
-                  keyboardType="numbers-and-punctuation"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  containerStyle={styles.fieldGap}
+                  icon="phone-outline"
+                  placeholder="Phone number"
+                  value={phone}
+                  onChangeText={setPhone}
+                  keyboardType="phone-pad"
                 />
-                <Text style={styles.dobHint}>You must be at least 13 years old to create an account.</Text>
+              </View>
+            </View>
+            <AuthInput
+              icon="email-outline"
+              placeholder="Email address"
+              value={email}
+              onChangeText={setEmail}
+              keyboardType="email-address"
+              autoCapitalize="none"
+              autoCorrect={false}
+              containerStyle={styles.fieldGap}
+            />
+            <AuthInput
+              icon="lock-outline"
+              placeholder="Set a password"
+              value={password}
+              onChangeText={setPassword}
+              secureTextEntry
+              secureToggle
+              containerStyle={styles.fieldGap}
+            />
+            <AuthInput
+              icon="calendar-outline"
+              placeholder="Date of birth (YYYY-MM-DD)"
+              value={dateOfBirth}
+              onChangeText={setDateOfBirth}
+              keyboardType="numbers-and-punctuation"
+              autoCapitalize="none"
+              autoCorrect={false}
+              containerStyle={styles.fieldGap}
+            />
+            <Text style={styles.dobHint}>You must be at least 13 years old to create an account.</Text>
 
-                <TurnstileWidget onToken={setTurnstileToken} />
+            <AuthButton
+              title="Sign Up"
+              onPress={handleRegister}
+              loading={loading}
+              variant="white"
+              style={styles.cta}
+            />
 
-                <AuthButton
-                  title="Sign Up"
-                  onPress={handleRegister}
-                  loading={loading}
-                  variant="white"
-                  style={styles.cta}
-                />
-
-                <View style={styles.switchRow}>
-                  <Text style={styles.switchText}>Have an account? </Text>
-                  <Pressable onPress={() => router.push('/login')} hitSlop={8}>
-                    <Text style={styles.switchLink}>Log In</Text>
-                  </Pressable>
-                </View>
-              </>
-            ) : (
-              <>
-                <Text style={styles.otpTitle}>Verify your number</Text>
-                <Text style={styles.otpSub}>
-                  We sent a 6-digit code to {toE164(country.dial, phone.trim())}. Enter it below — it expires in 10
-                  minutes.
-                </Text>
-                <OtpCubes
-                  phone={toE164(country.dial, phone.trim())}
-                  phase={otpPhase}
-                  errorMessage={otpError}
-                  busy={otpBusy}
-                  resetNonce={otpNonce}
-                  onCodeComplete={handleCodeComplete}
-                  onResend={handleResend}
-                  onReset={handleOtpReset}
-                />
-                {otpPhase === 'success' && (
-                  <Text style={styles.otpSuccess}>Number verified — creating your account…</Text>
-                )}
-                <Pressable
-                  onPress={() => {
-                    setStage('form');
-                    setOtpPhase('idle');
-                    setOtpError(null);
-                  }}
-                  hitSlop={8}
-                  style={styles.changeNumber}
-                >
-                  <Text style={styles.changeNumberText}>Change number</Text>
-                </Pressable>
-              </>
-            )}
+            <View style={styles.switchRow}>
+              <Text style={styles.switchText}>Have an account? </Text>
+              <Pressable onPress={() => router.push('/login')} hitSlop={8}>
+                <Text style={styles.switchLink}>Log In</Text>
+              </Pressable>
+            </View>
           </Animated.View>
 
           <View style={styles.termsRow}>
@@ -640,35 +457,6 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontFamily: AuthTheme.fonts.bodyBold,
     fontSize: 14,
-    textDecorationLine: 'underline',
-  },
-  otpTitle: {
-    color: '#fff',
-    fontFamily: AuthTheme.fonts.headline,
-    fontSize: 20,
-    textAlign: 'center',
-    marginBottom: 8,
-  },
-  otpSub: {
-    color: AuthTheme.colors.subtext,
-    fontFamily: AuthTheme.fonts.body,
-    fontSize: 13,
-    textAlign: 'center',
-    lineHeight: 19,
-    marginBottom: 8,
-  },
-  otpSuccess: {
-    color: '#2dd4a0',
-    fontFamily: AuthTheme.fonts.body,
-    fontSize: 13,
-    textAlign: 'center',
-    marginTop: 12,
-  },
-  changeNumber: { alignItems: 'center', marginTop: 16 },
-  changeNumberText: {
-    color: '#fff',
-    fontFamily: AuthTheme.fonts.body,
-    fontSize: 13,
     textDecorationLine: 'underline',
   },
   termsRow: {

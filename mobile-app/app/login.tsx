@@ -18,18 +18,17 @@ import { showAppDialog } from '../utils/dialog';
 import { ensureProfile, friendlyAuthError, resendConfirmation } from '../utils/auth';
 import { getBackendUrl } from '../utils/backendUrl';
 import { setDobBackfillInProgress, refreshSessionWithDob } from '../utils/dobGate';
-import { checkLoginPrecheck, requestForgotPassword, requestLoginCode, submitProfileDob, verifyLoginCode } from '../utils/phoneAuth';
+import { checkLoginPrecheck, requestForgotPassword, submitProfileDob } from '../utils/phoneAuth';
 import { validateDateOfBirth } from '../utils/dob';
 import { DEFAULT_COUNTRY, nationalDigitsValid, toE164, type CountryOption } from '../utils/phone';
 import { PRIVACY_URL, TERMS_URL } from '../constants/legal';
+import { phoneToAuthEmail } from '../utils/phoneAuthEmail';
 import GlobeWireframe from '../components/GlobeWireframe';
-import OtpCubes, { type OtpPhase } from '../components/OtpCubes';
 import AuthInput from '../components/auth/Input';
 import AuthButton from '../components/auth/Button';
 import CountryPicker from '../components/auth/CountryPicker';
 import SocialButton, { OrDivider } from '../components/auth/SocialButton';
 import { signInWithGoogle } from '../utils/googleAuth';
-import TurnstileWidget from '../components/TurnstileWidget';
 import { AuthTheme } from '../constants/auth-theme';
 
 const BACKEND_URL = getBackendUrl();
@@ -40,12 +39,14 @@ const BACKEND_URL = getBackendUrl();
  * the Sign in / Create account toggle, white Google button, and
  * the white submit button.
  *
- * Login is by MOBILE NUMBER + password, with an SMS code step.
- * Supabase auth is email-based, so the phone is verified by OTP
- * first (POST /auth/login/request-code → verify-code, which returns
- * the account email) and then signInWithPassword runs. There is no
- * phone-to-email resolve endpoint anymore: resolving a phone to an
- * email for an unauthenticated caller leaked account existence.
+ * Login is by MOBILE NUMBER + password, direct — no OTP, no SMS
+ * code step. Supabase auth is email-based, so the phone maps to a
+ * synthetic address (utils/phoneAuthEmail) that register computes
+ * the same way, and signInWithPassword runs straight against it.
+ * Existing accounts created under their real email were migrated
+ * to the derived address (real email kept in user_metadata as
+ * contact_email); the old phone→email resolve endpoint is gone and
+ * is not needed any more.
  */
 export default function LoginScreen() {
   const router = useRouter();
@@ -60,26 +61,15 @@ export default function LoginScreen() {
   // pre-gate Google accounts never passed signup/complete's DOB
   // check. The DOB field below only appears when a Google sign-in
   // lands without a DOB on record — the user enters it, then taps
-  // Google again. Phone-OTP sign-in is untouched.
+  // Google again.
   const [dateOfBirth, setDateOfBirth] = useState('');
   const [googleDobNeeded, setGoogleDobNeeded] = useState(false);
 
-  // OTP stage: the digits live inside OtpCubes; the parent only
-  // holds the phase, the same way register.tsx wires it.
-  const [stage, setStage] = useState<'form' | 'otp'>('form');
-  const [otpPhase, setOtpPhase] = useState<OtpPhase>('idle');
-  const [otpError, setOtpError] = useState<string | null>(null);
-  const [otpNonce, setOtpNonce] = useState(0);
-  const [otpBusy, setOtpBusy] = useState(false);
-
-  // Turnstile bot-check token (6.3): solved by the widget below on
-  // the form stage; passed to the OTP request-code calls. Null when
-  // the widget is unconfigured or the token expired — the calls then
-  // proceed token-less and the server decides.
-  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
-
-  // Step 1: SMS the code to the number. The password stays typed —
-  // step 2 signs in with it once the code verifies.
+  // Direct sign-in: mobile number + password, no code step. The
+  // phone maps to the synthetic Supabase email register used, so
+  // signInWithPassword runs straight away — no backend call, no
+  // SMS. The precheck below is the only backend touch, and it
+  // fails OPEN when the backend cannot be reached.
   const handleLogin = async () => {
     const cleanPhone = phone.trim();
     if (!cleanPhone || !password) {
@@ -96,66 +86,15 @@ export default function LoginScreen() {
       return;
     }
 
+    const authEmail = phoneToAuthEmail(toE164(country.dial, cleanPhone));
     setLoading(true);
     try {
-      const res = await requestLoginCode(BACKEND_URL, toE164(country.dial, cleanPhone), turnstileToken ?? undefined);
-      if (!res.reached) {
-        showAppDialog(
-          'No Connection',
-          res.failure === 'timeout'
-            ? 'The request timed out — the SafeLife servers took too long to answer. Check your connection and try again.'
-            : 'Could not reach the SafeLife servers. Check your internet and try again.'
-        );
-        return;
-      }
-      if (!res.success) {
-        showAppDialog(
-          'Code Not Sent',
-          res.reason === 'channel-not-configured'
-            ? 'SMS is not configured yet. Please try again later.'
-            : res.error || 'The code could not be sent. Please try again.'
-        );
-        return;
-      }
-      setOtpPhase('idle');
-      setOtpError(null);
-      setStage('otp');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // Step 2: verify the code, take the returned email, sign in.
-  const handleCodeComplete = async (submitted: string) => {
-    if (!/^\d{6}$/.test(submitted)) return;
-    setOtpPhase('verifying');
-    setOtpError(null);
-    setOtpBusy(true);
-    try {
-      const res = await verifyLoginCode(BACKEND_URL, toE164(country.dial, phone.trim()), submitted);
-      if (!res.reached) {
-        showAppDialog(
-          'No Connection',
-          res.failure === 'timeout'
-            ? 'The request timed out — the SafeLife servers took too long to answer. Your code may still be unused; try again.'
-            : 'Could not reach the SafeLife servers. Check your internet and try again.'
-        );
-        setOtpPhase('idle');
-        setOtpNonce((n) => n + 1);
-        return;
-      }
-      if (!res.success || !res.email) {
-        setOtpError(res.error || 'That code isn’t right. Please try again.');
-        setOtpPhase('error');
-        return;
-      }
-      setOtpPhase('success');
       // (2.4) Per-email login-attempt precheck BEFORE sign-in: the
       // backend 429s when this email has had too many attempts. On
       // 429 do NOT attempt sign-in. On network error to the precheck
       // (reached:false) proceed — fail-open for availability, since
       // Supabase still enforces its own server-side limits.
-      const precheck = await checkLoginPrecheck(BACKEND_URL, res.email);
+      const precheck = await checkLoginPrecheck(BACKEND_URL, authEmail);
       if (!precheck.allowed) {
         showAppDialog(
           'Too Many Attempts',
@@ -163,8 +102,6 @@ export default function LoginScreen() {
             ? `Too many login attempts for this account. Try again in ${precheck.retryAfterSeconds} seconds.`
             : 'Too many login attempts for this account. Try again later.'
         );
-        setStage('form');
-        setOtpPhase('idle');
         return;
       }
       // H15 race guard (utils/dobGate.ts): if the DOB field already
@@ -174,7 +111,7 @@ export default function LoginScreen() {
       // in flight. Cleared in the finally below on every exit.
       if (validateDateOfBirth(dateOfBirth).ok) setDobBackfillInProgress(true);
       const { data, error } = await supabase.auth.signInWithPassword({
-        email: res.email,
+        email: authEmail,
         password,
       });
       if (error) {
@@ -183,17 +120,13 @@ export default function LoginScreen() {
             'Verify Your Email',
             'Your account is created but not verified yet. Check your inbox for the confirmation link.',
             [
-              { text: 'Resend Link', onPress: () => resendConfirmation(res.email!) },
+              { text: 'Resend Link', onPress: () => resendConfirmation(authEmail) },
               { text: 'OK', style: 'cancel' },
             ]
           );
-          setStage('form');
-          setOtpPhase('idle');
           return;
         }
         showAppDialog('Login Failed', friendlyAuthError(error));
-        setStage('form');
-        setOtpPhase('idle');
         return;
       }
       if (data.session && data.user) {
@@ -216,8 +149,6 @@ export default function LoginScreen() {
               'Date of Birth Required',
               'This account has no date of birth on record — you must be at least 13 to use SafeLife. Please enter your date of birth in the field below, then sign in again.'
             );
-            setStage('form');
-            setOtpPhase('idle');
             return;
           }
           const posted = await submitProfileDob(BACKEND_URL, dob.iso);
@@ -229,8 +160,6 @@ export default function LoginScreen() {
                 ? posted.error || 'Your date of birth could not be saved. Please try signing in again.'
                 : 'Could not reach the SafeLife servers. Please check your internet and try signing in again.'
             );
-            setStage('form');
-            setOtpPhase('idle');
             return;
           }
           // DOB saved server-side — pull it into the local JWT
@@ -244,8 +173,6 @@ export default function LoginScreen() {
               'Sign-In Incomplete',
               'Your date of birth was saved, but the sign-in could not be refreshed. Please sign in again.'
             );
-            setStage('form');
-            setOtpPhase('idle');
             return;
           }
           user = refreshed;
@@ -255,41 +182,12 @@ export default function LoginScreen() {
       } else {
         // No error but no session either: never fail silently.
         showAppDialog('Sign-In Incomplete', 'Sign-in did not finish. Please try again.');
-        setStage('form');
-        setOtpPhase('idle');
       }
     } catch (e: any) {
       showAppDialog('Login Failed', friendlyAuthError(e));
-      setStage('form');
-      setOtpPhase('idle');
     } finally {
-      setOtpBusy(false);
+      setLoading(false);
       setDobBackfillInProgress(false);
-    }
-  };
-
-  // OtpCubes calls this after its error animation played out: the
-  // cubes spring back, the boxes clear, entry starts over.
-  const handleOtpReset = () => {
-    setOtpPhase('idle');
-    setOtpError(null);
-    setOtpNonce((n) => n + 1);
-  };
-
-  const handleResend = async () => {
-    setOtpBusy(true);
-    try {
-      const res = await requestLoginCode(BACKEND_URL, toE164(country.dial, phone.trim()), turnstileToken ?? undefined);
-      if (!res.reached || !res.success) {
-        showAppDialog(
-          'Code Not Sent',
-          res.reason === 'channel-not-configured'
-            ? 'SMS is not configured yet. Please try again later.'
-            : res.error || 'The code could not be sent. Please try again.'
-        );
-      }
-    } finally {
-      setOtpBusy(false);
     }
   };
 
@@ -398,8 +296,7 @@ export default function LoginScreen() {
             }
             const res = await requestForgotPassword(
               BACKEND_URL,
-              toE164(country.dial, phone.trim()),
-              turnstileToken ?? undefined
+              toE164(country.dial, phone.trim())
             );
             showAppDialog(
               res.reached ? 'Email Sent' : 'No Connection',
@@ -468,83 +365,45 @@ export default function LoginScreen() {
 
             <OrDivider label="or continue with mobile" />
 
-            {stage === 'form' ? (
-              <>
-                <View style={styles.phoneRow}>
-                  <CountryPicker value={country} onChange={setCountry} />
-                  <View style={styles.phoneInput}>
-                    <AuthInput
-                      icon="phone-outline"
-                      placeholder="Mobile number"
-                      value={phone}
-                      onChangeText={setPhone}
-                      keyboardType="phone-pad"
-                    />
-                  </View>
-                </View>
+            <View style={styles.phoneRow}>
+              <CountryPicker value={country} onChange={setCountry} />
+              <View style={styles.phoneInput}>
                 <AuthInput
-                  icon="lock-outline"
-                  placeholder="Password"
-                  value={password}
-                  onChangeText={setPassword}
-                  secureTextEntry
-                  secureToggle
-                  containerStyle={styles.fieldGap}
+                  icon="phone-outline"
+                  placeholder="Mobile number"
+                  value={phone}
+                  onChangeText={setPhone}
+                  keyboardType="phone-pad"
                 />
-                <Pressable onPress={handleForgotPassword} hitSlop={10}>
-                  <Text style={styles.forgot}>Forgot Password?</Text>
-                </Pressable>
+              </View>
+            </View>
+            <AuthInput
+              icon="lock-outline"
+              placeholder="Password"
+              value={password}
+              onChangeText={setPassword}
+              secureTextEntry
+              secureToggle
+              containerStyle={styles.fieldGap}
+            />
+            <Pressable onPress={handleForgotPassword} hitSlop={10}>
+              <Text style={styles.forgot}>Forgot Password?</Text>
+            </Pressable>
 
-                <TurnstileWidget onToken={setTurnstileToken} />
+            <AuthButton
+              title="Sign In"
+              onPress={handleLogin}
+              loading={loading}
+              variant="white"
+              style={styles.cta}
+            />
 
-                <AuthButton
-                  title="Send Code"
-                  onPress={handleLogin}
-                  loading={loading}
-                  variant="white"
-                  style={styles.cta}
-                />
-
-                <View style={styles.switchRow}>
-                  <Text style={styles.switchText}>Don&apos;t have an account? </Text>
-                  <Pressable onPress={() => router.push('/register')} hitSlop={8}>
-                    <Text style={styles.switchLink}>Sign Up</Text>
-                  </Pressable>
-                </View>
-              </>
-            ) : (
-              <>
-                <Text style={styles.otpTitle}>Verify your number</Text>
-                <Text style={styles.otpSub}>
-                  We sent a 6-digit code to {toE164(country.dial, phone.trim())}. Enter it below — it expires in 10
-                  minutes.
-                </Text>
-                <OtpCubes
-                  phone={toE164(country.dial, phone.trim())}
-                  phase={otpPhase}
-                  errorMessage={otpError}
-                  busy={otpBusy}
-                  resetNonce={otpNonce}
-                  onCodeComplete={handleCodeComplete}
-                  onResend={handleResend}
-                  onReset={handleOtpReset}
-                />
-                {otpPhase === 'success' && (
-                  <Text style={styles.otpSuccess}>Number verified — signing you in…</Text>
-                )}
-                <Pressable
-                  onPress={() => {
-                    setStage('form');
-                    setOtpPhase('idle');
-                    setOtpError(null);
-                  }}
-                  hitSlop={8}
-                  style={styles.changeNumber}
-                >
-                  <Text style={styles.changeNumberText}>Change number</Text>
-                </Pressable>
-              </>
-            )}
+            <View style={styles.switchRow}>
+              <Text style={styles.switchText}>Don&apos;t have an account? </Text>
+              <Pressable onPress={() => router.push('/register')} hitSlop={8}>
+                <Text style={styles.switchLink}>Sign Up</Text>
+              </Pressable>
+            </View>
           </Animated.View>
 
           <View style={styles.termsRow}>
@@ -626,35 +485,6 @@ const styles = StyleSheet.create({
   },
   phoneRow: { flexDirection: 'row', gap: 10, alignItems: 'flex-start' },
   phoneInput: { flex: 1 },
-  otpTitle: {
-    color: '#fff',
-    fontFamily: AuthTheme.fonts.headline,
-    fontSize: 20,
-    textAlign: 'center',
-    marginBottom: 8,
-  },
-  otpSub: {
-    color: AuthTheme.colors.subtext,
-    fontFamily: AuthTheme.fonts.body,
-    fontSize: 13,
-    textAlign: 'center',
-    lineHeight: 19,
-    marginBottom: 8,
-  },
-  otpSuccess: {
-    color: '#2dd4a0',
-    fontFamily: AuthTheme.fonts.body,
-    fontSize: 13,
-    textAlign: 'center',
-    marginTop: 12,
-  },
-  changeNumber: { alignItems: 'center', marginTop: 16 },
-  changeNumberText: {
-    color: '#fff',
-    fontFamily: AuthTheme.fonts.body,
-    fontSize: 13,
-    textDecorationLine: 'underline',
-  },
   forgot: {
     color: '#fff',
     fontFamily: AuthTheme.fonts.label,

@@ -82,7 +82,13 @@ export async function ensureProfile(user: User): Promise<void> {
       id: user.id,
       first_name: firstName,
       last_name: lastName,
-      email: user.email || '',
+      // Phone accounts sign in under a synthetic auth email
+      // (utils/phoneAuthEmail); the profiles row keeps the REAL
+      // contact email from metadata when one is stored, so the
+      // profile still shows an address the user can be reached at.
+      // Google accounts carry no contact_email — they fall back to
+      // the auth email, as before.
+      email: meta.contact_email || user.email || '',
       phone: meta.phone || '',
     };
     // CSPRNG id (4.2): crypto.getRandomValues, never Math.random —
