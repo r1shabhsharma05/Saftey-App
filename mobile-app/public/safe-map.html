@@ -169,31 +169,66 @@
     return { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng, places: null };
   }
 
-  function fetchOverpass(lat, lng) {
-    var query = '[out:json];(nwr["amenity"="police"](around:50000,' + lat + ',' + lng + ');'
+  // Same resilient chain as the app (app/(tabs)/index.tsx fetchSafePlacesCache):
+  // backend /safe-places proxy first (server-side Overpass, cached), then the
+  // two public Overpass mirrors. Each attempt gets a 25s timeout so a hung
+  // mirror falls through instead of hanging the map forever. Overpass has
+  // been returning 406 / timing out (2026-11-29), which is why the page
+  // previously showed "Could not load safe places" with a single endpoint.
+  var BACKEND_URL = 'https://safelife-backend-rish0000-dots-projects.vercel.app';
+
+  function fetchWithTimeout(url, ms) {
+    var controller = new AbortController();
+    var t = setTimeout(function () { controller.abort(); }, ms);
+    return fetch(url, { signal: controller.signal })
+      .then(function (r) { clearTimeout(t); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .catch(function (e) { clearTimeout(t); throw e; });
+  }
+
+  function parseOverpass(data) {
+    return (data.elements || []).map(function (el) {
+      var amenity = (el.tags && el.tags.amenity) || '';
+      var tourism = (el.tags && el.tags.tourism) || '';
+      var shop = (el.tags && el.tags.shop) || '';
+      var name = ((el.tags && el.tags.name) || '').toLowerCase();
+      var category = 'other';
+      if (amenity.indexOf('police') !== -1) category = 'police';
+      else if (amenity.indexOf('university') !== -1 || amenity.indexOf('college') !== -1) category = 'university';
+      else if (amenity.indexOf('hospital') !== -1 || amenity.indexOf('clinic') !== -1) category = 'hospital';
+      else if (tourism.indexOf('hostel') !== -1 || name.indexOf('hostel') !== -1) category = 'hostel';
+      else if (amenity.indexOf('mall') !== -1 || amenity.indexOf('cafe') !== -1 || shop !== '') category = 'crowd';
+      return {
+        id: el.id, lat: el.lat || (el.center && el.center.lat), lng: el.lon || (el.center && el.center.lon),
+        name: (el.tags && el.tags.name) || category.toUpperCase(), category: category
+      };
+    }).filter(function (p) { return p.lat && p.lng; });
+  }
+
+  function fetchPlaces(lat, lng) {
+    // Police radius 20km, matching the app (was 50km — heavier query).
+    var query = '[out:json];(nwr["amenity"="police"](around:20000,' + lat + ',' + lng + ');'
       + 'nwr["amenity"~"hospital|clinic|mall|cafe|bank|pharmacy|university|college"](around:10000,' + lat + ',' + lng + ');'
       + 'nwr["tourism"~"hostel|hotel"](around:10000,' + lat + ',' + lng + ');'
       + 'nwr["shop"~"mall|supermarket|department_store"](around:10000,' + lat + ',' + lng + '););out center;';
-    return fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(query))
-      .then(function (r) { if (!r.ok) throw new Error('Overpass ' + r.status); return r.json(); })
-      .then(function (data) {
-        return (data.elements || []).map(function (el) {
-          var amenity = (el.tags && el.tags.amenity) || '';
-          var tourism = (el.tags && el.tags.tourism) || '';
-          var shop = (el.tags && el.tags.shop) || '';
-          var name = ((el.tags && el.tags.name) || '').toLowerCase();
-          var category = 'other';
-          if (amenity.indexOf('police') !== -1) category = 'police';
-          else if (amenity.indexOf('university') !== -1 || amenity.indexOf('college') !== -1) category = 'university';
-          else if (amenity.indexOf('hospital') !== -1 || amenity.indexOf('clinic') !== -1) category = 'hospital';
-          else if (tourism.indexOf('hostel') !== -1 || name.indexOf('hostel') !== -1) category = 'hostel';
-          else if (amenity.indexOf('mall') !== -1 || amenity.indexOf('cafe') !== -1 || shop !== '') category = 'crowd';
-          return {
-            id: el.id, lat: el.lat || (el.center && el.center.lat), lng: el.lon || (el.center && el.center.lon),
-            name: (el.tags && el.tags.name) || category.toUpperCase(), category: category
-          };
-        }).filter(function (p) { return p.lat && p.lng; });
-      });
+    var urls = [
+      BACKEND_URL + '/safe-places?lat=' + lat + '&lng=' + lng,
+      'https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(query),
+      'https://overpass.kumi.systems/api/interpreter?data=' + encodeURIComponent(query)
+    ];
+    var lastErr = null;
+    var chain = Promise.reject();
+    urls.forEach(function (url) {
+      chain = chain.catch(function () {
+        return fetchWithTimeout(url, 25000).then(function (data) {
+          // Backend proxy returns { success, places } or the raw Overpass
+          // shape; normalise both to an elements list.
+          if (data && data.places) return data.places;
+          if (data && data.success === false) throw new Error('Backend: ' + (data.error || 'lookup failed'));
+          return parseOverpass(data);
+        });
+      }).catch(function (e) { lastErr = e; throw e; });
+    });
+    return chain.catch(function () { throw lastErr || new Error('Places unreachable'); });
   }
 
   function fetchRoute(fromLat, fromLng, toLat, toLng) {
@@ -361,7 +396,7 @@
     if (input.places && input.places.length) {
       applyPlaces(input.places);
     } else {
-      fetchOverpass(userLat, userLng)
+      fetchPlaces(userLat, userLng)
         .then(applyPlaces)
         .catch(function () {
           showError('Could not load safe places. Check your connection and try again.');
