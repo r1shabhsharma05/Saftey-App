@@ -2,12 +2,10 @@ import { DarkTheme, DefaultTheme, ThemeProvider } from '@react-navigation/native
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useState } from 'react';
-import { AppState, Pressable, StyleSheet } from 'react-native';
-import Reanimated, { FadeOut } from 'react-native-reanimated';
+import { AppState } from 'react-native';
 import { supabase } from '../utils/supabase';
 import { authenticateForUnlock, backgroundedForMs, getBiometricCapability, isBiometricLockEnabled, noteBackgrounded, recentlyUnlocked } from '../utils/biometricLock';
 import BiometricLockScreen from '../components/BiometricLockScreen';
-import AnimatedLogo from '../components/AnimatedLogo';
 import AppDialogHost from '../components/ui/AppDialog';
 import * as SplashScreen from 'expo-splash-screen';
 import { 
@@ -61,7 +59,6 @@ export default function RootLayout() {
   const segments = useSegments();
   const [session, setSession] = useState<any>(null);
   const [initialized, setInitialized] = useState(false);
-  const [introVisible, setIntroVisible] = useState(true);
   // Biometric app lock: true = the lock screen covers the tabs.
   const [locked, setLocked] = useState(false);
   // H18 force-update gate: true = this build is below the backend's
@@ -272,19 +269,6 @@ export default function RootLayout() {
     }
   }, [session, initialized, segments, fontsLoaded, fontError, updateRequired, dobBlocked]);
 
-  // Animated app-open intro. The native splash is static by platform
-  // design, so the moment the app is actually ready this overlay takes
-  // over with the animated logo, plays briefly, and fades — the open
-  // feels designed and fast instead of "default splash, then app".
-  // It never delays readiness (same gate as the tree below) and a tap
-  // skips it once ready.
-  const appReady = initialized && (fontsLoaded || !!fontError);
-  useEffect(() => {
-    if (!appReady || !introVisible) return;
-    const t = setTimeout(() => setIntroVisible(false), 950);
-    return () => clearTimeout(t);
-  }, [appReady, introVisible]);
-
   if (!fontsLoaded && !fontError) {
     return null;
   }
@@ -307,27 +291,6 @@ export default function RootLayout() {
       {updateRequired ? (
         <ForceUpdateScreen minSupportedVersion={minVersion} latestVersion={latestVersion} />
       ) : null}
-      {introVisible && (
-        <Reanimated.View exiting={FadeOut.duration(320)} style={styles.intro}>
-          <Pressable
-            style={styles.introFill}
-            onPress={() => {
-              if (appReady) setIntroVisible(false);
-            }}
-          >
-            <AnimatedLogo />
-          </Pressable>
-        </Reanimated.View>
-      )}
     </ThemeProvider>
   );
 }
-
-const styles = StyleSheet.create({
-  intro: {
-    ...StyleSheet.absoluteFill,
-    backgroundColor: '#0c0c1d',
-    zIndex: 50,
-  },
-  introFill: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-});
