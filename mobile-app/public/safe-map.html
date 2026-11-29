@@ -5,13 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="referrer" content="strict-origin-when-cross-origin" />
 <title>SafeLife — Safe Map 3D</title>
-<link
-  rel="stylesheet"
-  href="https://unpkg.com/maplibre-gl@5.7.0/dist/maplibre-gl.css"
-  integrity="sha384-gNYNsUmuZqDYiT3gbirWTV5K7rt71RoveS/yXAaU09d4ZUmeDVTD3XoqB6uJAIFR"
-  crossorigin="anonymous"
-  referrerpolicy="no-referrer"
-/>
+<link rel="preconnect" href="https://basemaps.cartocdn.com" />
+<link rel="stylesheet" href="vendor/maplibre-gl.css" />
 <style>
   :root {
     --bg: #0c0c1d;
@@ -104,20 +99,12 @@
 <div id="loading"><div class="spinner"></div><p>Loading 3D map…</p></div>
 <div id="error"><h2>Map failed to load</h2><p id="errorMsg">Check your connection and try again.</p></div>
 
-<script
-  defer
-  src="https://unpkg.com/maplibre-gl@5.7.0/dist/maplibre-gl.js"
-  integrity="sha384-Blts4zGbI8Hh/NvhcxTYsF2uLBbYIwHXEhPMxN3XpadJCDgstyLfJA3opgmkfBOc"
-  crossorigin="anonymous"
-  referrerpolicy="no-referrer"
-></script>
-<script
-  defer
-  src="https://unpkg.com/deck.gl@9.1.0/dist.min.js"
-  integrity="sha384-oIYq6WIbUAkLh+G5kXdkvUvEg5SUHM2mwKW7lvZqD48w0Z72htHrbtMkwJaAqd12"
-  crossorigin="anonymous"
-  referrerpolicy="no-referrer"
-></script>
+<!-- Map libraries self-hosted (vendor/) instead of unpkg CDN: same-origin
+     from Vercel edge, no extra DNS/TLS handshake, and a CDN stall can no
+     longer leave the page on the spinner forever. Exact same bytes as the
+     pinned CDN versions (maplibre-gl 5.7.0, deck.gl 9.1.0). -->
+<script defer src="vendor/maplibre-gl.js"></script>
+<script defer src="vendor/deck.gl.min.js"></script>
 <script>
 (function () {
   'use strict';
@@ -202,6 +189,26 @@
         name: (el.tags && el.tags.name) || category.toUpperCase(), category: category
       };
     }).filter(function (p) { return p.lat && p.lng; });
+  }
+
+  // Places cache (repeat loads show columns instantly while the background
+  // refresh runs). 1 h TTL, valid within ~2 km of the cached location.
+  var PLACES_CACHE_KEY = 'safelife-safe-places-v1';
+  function readPlacesCache(lat, lng) {
+    try {
+      var raw = localStorage.getItem(PLACES_CACHE_KEY);
+      if (!raw) return null;
+      var c = JSON.parse(raw);
+      if (!c || !c.places || !c.places.length) return null;
+      if (Date.now() - c.ts > 3600e3) return null;
+      if (haversine(lat, lng, c.lat, c.lng) > 2000) return null;
+      return c.places;
+    } catch (e) { return null; }
+  }
+  function savePlacesCache(lat, lng, places) {
+    try {
+      localStorage.setItem(PLACES_CACHE_KEY, JSON.stringify({ lat: lat, lng: lng, places: places, ts: Date.now() }));
+    } catch (e) { /* storage unavailable (private mode, WebView) — map still works */ }
   }
 
   function fetchPlaces(lat, lng) {
@@ -408,16 +415,39 @@
       } catch (err) { /* ignore malformed messages */ }
     });
 
+    // Fast first paint: map + user dot render immediately; places load in
+    // the background and swap in when ready. The full-screen spinner used
+    // to wait on the whole places chain (up to ~50 s when the mirrors are
+    // down) before showing anything.
+    renderLayers();
+    document.getElementById('loading').classList.add('hidden');
+    window.__safemapReady = true;
+
     if (input.places && input.places.length) {
       applyPlaces(input.places);
     } else {
+      // Cached places first (instant columns on repeat loads), then a
+      // background refresh. A failed refresh never blanks the map — it
+      // only updates the status line.
+      var cached = readPlacesCache(userLat, userLng);
+      if (cached) applyPlaces(cached);
+      else document.getElementById('status').textContent = 'Finding safe places nearby…';
       fetchPlaces(userLat, userLng)
-        .then(applyPlaces)
+        .then(function (places) { savePlacesCache(userLat, userLng, places); applyPlaces(places); })
         .catch(function () {
-          showError('Could not load safe places. Check your connection and try again.');
+          if (!cached) document.getElementById('status').textContent = 'Safe places unavailable — check connection';
         });
     }
   }
+
+  // If the libraries never arrive, the spinner used to hang forever with no
+  // explanation. After 10 s without a ready map, say so (skipped when init
+  // already showed its own error).
+  setTimeout(function () {
+    if (!window.__safemapReady && !document.getElementById('loading').classList.contains('hidden')) {
+      showError('Map failed to load. Check your connection and try again.');
+    }
+  }, 10000);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
