@@ -349,7 +349,17 @@
 
     function loadRoute(place) {
       return fetchRoute(userLat, userLng, place.lat, place.lng)
-        .then(function (route) { state.route = route; renderLayers(); })
+        .then(function (route) {
+          // OSRM snaps the route to roads, so it starts/ends away from the
+          // user and the place (e.g. user in a lawn, place off-road) — the
+          // line then looked like a floating segment. Stitch both endpoints
+          // in so the line runs continuously dot → road → column.
+          var coords = route.geometry.coordinates.slice();
+          coords.unshift([userLng, userLat]);
+          coords.push([place.lng, place.lat]);
+          route.geometry.coordinates = coords;
+          state.route = route; renderLayers();
+        })
         .catch(function () {
           state.route = { geometry: { coordinates: [[userLng, userLat], [place.lng, place.lat]] } };
           renderLayers();
