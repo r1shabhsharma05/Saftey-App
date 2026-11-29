@@ -57,7 +57,7 @@
   }
   .btn.ghost { background: rgba(255,255,255,0.08); color: var(--text); border: 1px solid var(--border); }
   .legend {
-    right: 12px; top: 76px;
+    right: 12px; top: 160px;
     background: var(--surface); border: 1px solid var(--border);
     border-radius: 12px; padding: 10px 12px; font-size: 11px;
     backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
@@ -97,7 +97,7 @@
   <p id="safeMeta">—</p>
   <div class="row">
     <a class="btn" id="navBtn" href="#" target="_blank" rel="noopener">Navigate →</a>
-    <button class="btn ghost" id="routeBtn" type="button">Show route</button>
+    <button class="btn ghost" id="routeBtn" type="button">Hide route</button>
   </div>
 </div>
 
@@ -261,8 +261,11 @@
       bearing: 0,
       attributionControl: false
     });
-    map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
-    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
+    // Zoom + attribution at top-right: the bottom card spans the full width
+    // at the bottom, so bottom-right controls rendered underneath it —
+    // invisible and unclickable. Legend moved down to clear them.
+    map.addControl(new maplibregl.AttributionControl({ compact: true }), 'top-right');
+    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
 
     // 3D buildings from the basemap's Protomaps source (best effort).
     map.on('style.load', function () {
@@ -309,12 +312,14 @@
         radius: 55, elevationScale: 1, extruded: true, pickable: true,
         onClick: function (info) { if (info.object) selectPlace(info.object); }
       }));
-      // Place name labels
+      // Place name labels — anchored ABOVE the column tops (column height +
+      // 30 m) so the column never occludes the text: at ground level the
+      // depth test hid the middle of each label behind its own column.
       layers.push(new deck.TextLayer({
         id: 'labels', data: state.places,
-        getPosition: function (d) { return [d.lng, d.lat]; },
+        getPosition: function (d) { return [d.lng, d.lat, (d.category === 'police' ? 320 : 200) + 30]; },
         getText: function (d) { return d.name; },
-        getSize: 13, getColor: [244, 246, 251], getPixelOffset: [0, -28],
+        getSize: 13, getColor: [244, 246, 251], getPixelOffset: [0, -10],
         fontFamily: 'system-ui, sans-serif', characterSet: 'auto', pickable: false
       }));
       // Route line to nearest safe place
