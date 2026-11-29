@@ -52,7 +52,7 @@
   }
   .btn.ghost { background: rgba(255,255,255,0.08); color: var(--text); border: 1px solid var(--border); }
   .legend {
-    right: 12px; top: 160px;
+    right: 12px; top: 200px;
     background: var(--surface); border: 1px solid var(--border);
     border-radius: 12px; padding: 10px 12px; font-size: 11px;
     backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
@@ -140,20 +140,25 @@
     return m >= 1000 ? (m / 1000).toFixed(1) + ' km' : Math.round(m) + ' m';
   }
 
-  // --- Data: WebView-injected > URL params > Overpass fetch ---
+  // --- Data: WebView-injected > URL params > geolocation > default centre ---
+  // `source` tells init whether the coords were given explicitly ('data' /
+  // 'params') or are just the fallback ('default') — only the fallback
+  // triggers a browser-geolocation attempt for the user's real position.
   function readInput() {
     var injected = window.SAFELIFE_DATA || null;
-    if (injected && injected.lat && injected.lng) return injected;
+    if (injected && injected.lat && injected.lng) {
+      return { lat: injected.lat, lng: injected.lng, places: injected.places || null, source: 'data' };
+    }
     try {
       var q = new URLSearchParams(location.search);
       var lat = parseFloat(q.get('lat')), lng = parseFloat(q.get('lng'));
       if (isFinite(lat) && isFinite(lng)) {
         var places = null;
         if (q.get('places')) places = JSON.parse(decodeURIComponent(q.get('places')));
-        return { lat: lat, lng: lng, places: places };
+        return { lat: lat, lng: lng, places: places, source: 'params' };
       }
     } catch (e) { /* fall through */ }
-    return { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng, places: null };
+    return { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng, places: null, source: 'default' };
   }
 
   // Same resilient chain as the app (app/(tabs)/index.tsx fetchSafePlacesCache):
@@ -273,6 +278,15 @@
     // invisible and unclickable. Legend moved down to clear them.
     map.addControl(new maplibregl.AttributionControl({ compact: true }), 'top-right');
     map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+    // "Locate me" button (top-right): re-centres on the user's real
+    // position on demand. Its own dot/circle are hidden — the page draws
+    // its own pulsing user dot; the control only supplies the coords.
+    var geoControl = new maplibregl.GeolocateControl({
+      positionOptions: { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 },
+      trackUserLocation: false, showUserLocation: false, showAccuracyCircle: false
+    });
+    map.addControl(geoControl, 'top-right');
+    geoControl.on('geolocate', function (e) { setUserLocation(e.coords.latitude, e.coords.longitude); });
 
     // 3D buildings from the basemap's Protomaps source (best effort).
     map.on('style.load', function () {
@@ -423,20 +437,53 @@
     document.getElementById('loading').classList.add('hidden');
     window.__safemapReady = true;
 
+    // Places for a location: cached first (instant columns), then a
+    // background refresh. A failed refresh never blanks the map — it only
+    // updates the status line. The token drops stale results when the
+    // user moves (e.g. geolocation lands after the default-centre fetch
+    // started) so an old response can't overwrite the new location.
+    var placesToken = 0;
+    function loadPlacesFor(lat, lng) {
+      var token = ++placesToken;
+      var cached = readPlacesCache(lat, lng);
+      if (cached) applyPlaces(cached);
+      else document.getElementById('status').textContent = 'Finding safe places nearby…';
+      fetchPlaces(lat, lng)
+        .then(function (places) {
+          if (token !== placesToken) return;
+          savePlacesCache(lat, lng, places); applyPlaces(places);
+        })
+        .catch(function () {
+          if (token !== placesToken) return;
+          if (!cached) document.getElementById('status').textContent = 'Safe places unavailable — check connection';
+        });
+    }
+
+    // Move the map + user dot + places to a new position (geolocation,
+    // "locate me" button). Rendered immediately; places reload for it.
+    function setUserLocation(lat, lng) {
+      userLat = lat; userLng = lng;
+      map.flyTo({ center: [userLng, userLat], zoom: 15 });
+      renderLayers();
+      loadPlacesFor(userLat, userLng);
+    }
+
     if (input.places && input.places.length) {
       applyPlaces(input.places);
     } else {
-      // Cached places first (instant columns on repeat loads), then a
-      // background refresh. A failed refresh never blanks the map — it
-      // only updates the status line.
-      var cached = readPlacesCache(userLat, userLng);
-      if (cached) applyPlaces(cached);
-      else document.getElementById('status').textContent = 'Finding safe places nearby…';
-      fetchPlaces(userLat, userLng)
-        .then(function (places) { savePlacesCache(userLat, userLng, places); applyPlaces(places); })
-        .catch(function () {
-          if (!cached) document.getElementById('status').textContent = 'Safe places unavailable — check connection';
-        });
+      loadPlacesFor(userLat, userLng);
+    }
+
+    // Current location: only when no explicit coords were given (WebView
+    // data / URL params already pin the position). The map already painted
+    // at the default centre, so a slow or denied permission never blocks
+    // the 1–2 s load — the map glides to the real position when it lands.
+    if (input.source === 'default' && navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        function (pos) { setUserLocation(pos.coords.latitude, pos.coords.longitude); },
+        function () { /* denied / unavailable — stay on the default centre */ },
+        { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+      );
     }
   }
 
