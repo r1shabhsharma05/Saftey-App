@@ -116,21 +116,18 @@ const unackedContacts = (alert, contacts) => {
 };
 
 // Schedules all three ladder steps as QStash delayed jobs to POST
-// /escalate. The job body carries the original SOS message + contact
-// phones/pushTokens (same pairing as D7/D9 retries: phones[i] ↔
-// pushTokens[i], empty placeholders preserve the pairing). Returns
-// {steps: [{step, delaySeconds, queued, reason?}]} — callers must
-// surface queued:false, never treat it as scheduled (qstash.js).
+// /escalate. The job body carries ONLY the alert id, step and HMAC
+// token (L-07/M-08): the callback re-reads the stored SOS message +
+// contacts from the alert record, so phones and push tokens never
+// sit in a third-party job queue and a token holder cannot rewrite
+// the message or recipients. `message` is still required — but only
+// as a liveness proof that the caller holds the stored original; it
+// never leaves this process. Returns {steps: [{step, delaySeconds,
+// queued, reason?}]} — callers must surface queued:false, never
+// treat it as scheduled (qstash.js).
 const scheduleEscalation = async ({ alertId, message, contacts = [] } = {}) => {
   const base = publicBaseUrl();
   const tokenFor = (step) => escalationToken(alertId, step);
-  const pairs = (Array.isArray(contacts) ? contacts : [])
-    .slice(0, 10)
-    .map((c) => ({
-      phone: typeof c?.phone === "string" ? c.phone.slice(0, 20) : "",
-      pushToken: typeof c?.pushToken === "string" ? c.pushToken.slice(0, 1024) : "",
-    }))
-    .filter((p) => p.phone || p.pushToken);
   const steps = await Promise.all(
     ESCALATION_STEPS.map(async ({ step, delaySeconds }) => {
       const token = tokenFor(step);
@@ -143,14 +140,7 @@ const scheduleEscalation = async ({ alertId, message, contacts = [] } = {}) => {
       // QStash does not hold the SOS response three timeouts long.
       const res = await publishDelayed({
         url: `${base}/escalate`,
-        body: {
-          alertId,
-          step,
-          token,
-          message,
-          contacts: pairs.map((p) => p.phone),
-          pushTokens: pairs.map((p) => p.pushToken),
-        },
+        body: { alertId, step, token },
         delaySeconds,
         deduplicationId: `escalation:${alertId}:${step}`,
       });

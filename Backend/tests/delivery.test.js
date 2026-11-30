@@ -147,7 +147,9 @@ test("scheduleRetry: no-more-retries past the last attempt", async () => {
 
 // Last in file by design: it installs a fake QStash transport for the
 // rest of this file's process (node:test runs each file isolated).
-test("scheduleRetry: phones and push tokens ride paired by index", async () => {
+// L-07/M-08: the job body carries ids + token ONLY — no message,
+// phones or push tokens (the callback re-reads the stored originals).
+test("scheduleRetry: job body carries ids + token only, no phones/tokens", async () => {
   const { _setQstashTransport } = require("../services/qstash");
   const bodies = [];
   _setQstashTransport(async (job) => {
@@ -176,9 +178,10 @@ test("scheduleRetry: phones and push tokens ride paired by index", async () => {
     });
     assert.deepEqual(res, { queued: true, attempt: 1, delaySeconds: 30 });
     assert.equal(bodies.length, 1);
-    assert.deepEqual(bodies[0].contacts, ["+919999999999", "", "+918888888888"]);
-    assert.deepEqual(bodies[0].pushTokens, ["tok-a", "tok-b", ""]);
-    assert.equal(bodies[0].contacts.length, bodies[0].pushTokens.length);
+    assert.deepEqual(Object.keys(bodies[0]).sort(), ["alertId", "attempt", "token"]);
+    assert.equal(bodies[0].alertId, "alert-1");
+    assert.equal(bodies[0].attempt, 1);
+    assert.ok(typeof bodies[0].token === "string" && bodies[0].token.length > 0);
   } finally {
     if (prevSecret === undefined) delete process.env.API_SECRET;
     else process.env.API_SECRET = prevSecret;

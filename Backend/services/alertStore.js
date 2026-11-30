@@ -10,8 +10,9 @@
 //
 // Row shape (see supabase/migrations/20261026080000_sos_alerts_audit.sql):
 // id, state, sent, failed, contacts_count, created_at, updated_at.
-const { dbStatus, dbUpsert, dbSelectOne } = require("./supabaseDb");
+const { dbStatus, dbUpsert, dbSelectOne, dbSelectBy } = require("./supabaseDb");
 const { guardianAlertSummary } = require("./guardianAlert");
+const { countingAcks } = require("./alertLifecycle");
 
 const MAX_ALERTS = 500;
 
@@ -51,7 +52,11 @@ const toRow = (alert) => ({
   sos_message: alert.sosMessage ?? null,
   sos_contacts: alert.sosContacts || [],
   retry_consumed: alert.retryConsumed || [],
-  // D21 guardian alert flow (migration 20261113080000_alert_guardians.sql):
+  // M-11 idempotency key: one UUID per SOS attempt-set, supplied
+  // by the client. A retry landing on another instance finds the
+  // same alert through the Postgres mirror (unique index on
+  // (owner_id, client_alert_id), migration 20261130120000).
+  client_alert_id: alert.clientAlertId ?? null,
   // responses + live pins + preset messages, one blob. Null for
   // alerts that predate D21 or never matched a guardian.
   guardians: alert.guardians ?? null,
@@ -78,6 +83,7 @@ const fromRow = (row) => ({
   sosMessage: row.sos_message ?? null,
   sosContacts: row.sos_contacts || [],
   retryConsumed: row.retry_consumed || [],
+  clientAlertId: row.client_alert_id ?? null,
   guardians: row.guardians ?? null,
 });
 
@@ -100,10 +106,12 @@ const toPublic = (alert) => ({
   updatedAt: alert.updatedAt,
   delivery: alert.delivery || [],
   retry: alert.retry || null,
-  // D10: ack hashes + escalation schedule/runs — what D5's status UI
-  // polls to show confirmations and ladder progress. Ack keys are
-  // hashes, safe to expose to the key-holding caller.
-  acks: alert.acks || [],
+  // D10: escalation schedule/runs — what D5's status UI polls to
+  // show confirmations and ladder progress. L-05: ack KEYS are
+  // never returned (they are truncated SHA-256 of contact phones —
+  // brute-forceable, and the owner already knows the contacts);
+  // only the count of ACKs that stop the ladder is exposed.
+  ackCount: countingAcks(alert).length,
   escalation: alert.escalation || null,
   lat: alert.lat ?? null,
   lng: alert.lng ?? null,
@@ -155,6 +163,33 @@ const get = async (id) => {
   return res.ok ? fromRow(res.row) : null;
 };
 
+// M-11: find the alert a clientAlertId already created for this
+// owner, within the 24 h dedup window. Memory first (the alert is
+// usually still on this instance), Postgres mirror second — a
+// retry landing on another instance still dedups once the mirror
+// migration is applied. A row the mirror cannot see (migration
+// unapplied, DB down) simply misses, and the route creates a new
+// alert: dedup is best-effort across instances, exact in-memory.
+const CLIENT_ALERT_DEDUP_MS = 24 * 60 * 60 * 1000;
+
+const findByClientAlertId = async (ownerId, clientAlertId, { nowMs = Date.now() } = {}) => {
+  if (typeof ownerId !== "string" || !ownerId || typeof clientAlertId !== "string" || !clientAlertId) {
+    return null;
+  }
+  for (const alert of memory.values()) {
+    if (alert.ownerId !== ownerId || alert.clientAlertId !== clientAlertId) continue;
+    if (nowMs - Date.parse(alert.createdAt) > CLIENT_ALERT_DEDUP_MS) continue;
+    return alert;
+  }
+  if (!dbStatus().configured) return null;
+  const res = await dbSelectBy("sos_alerts", "client_alert_id", clientAlertId);
+  if (!res.ok) return null;
+  const alert = fromRow(res.row);
+  if (alert.ownerId !== ownerId) return null;
+  if (nowMs - Date.parse(alert.createdAt) > CLIENT_ALERT_DEDUP_MS) return null;
+  return alert;
+};
+
 // Live alerts one guardian was notified about (D21 guardian poll).
 // Memory scan over the ≤500 bounded alerts: same-instance only
 // until the Supabase mirror is live (same caveat as get above), and
@@ -191,12 +226,41 @@ const deleteByOwner = (ownerId) => {
   return removed;
 };
 
+// Retention purge (N-05, 2026-11-30): rounds the in-memory copy of
+// closed/failed alerts older than alertDays to the 2 dp ~1.1 km
+// cell — the same maths as retention.js _roundToCell. Postgres rows
+// are rounded by retention.js; without this, a stale in-memory
+// alert re-saved after the purge would re-upsert precise coords.
+// Live states are never touched. Only rows whose rounded value
+// actually changes are counted.
+const roundStaleClosed = (alertDays, nowMs = Date.now()) => {
+  const days = typeof alertDays === "number" && Number.isFinite(alertDays) && alertDays > 0 ? alertDays : 90;
+  const cutoff = nowMs - days * 24 * 60 * 60 * 1000;
+  let rounded = 0;
+  for (const a of memory.values()) {
+    if (a.state !== "closed" && a.state !== "failed") continue;
+    const created = Date.parse(a.createdAt);
+    if (Number.isNaN(created) || created >= cutoff) continue;
+    const lat = typeof a.lat === "number" ? Math.round(a.lat * 100) / 100 : null;
+    const lng = typeof a.lng === "number" ? Math.round(a.lng * 100) / 100 : null;
+    if (lat === null || lng === null) continue;
+    if (lat === a.lat && lng === a.lng) continue;
+    a.lat = lat;
+    a.lng = lng;
+    rounded += 1;
+  }
+  return rounded;
+};
+
 module.exports = {
   save,
   get,
   toPublic,
   findAlertsForGuardian,
+  findByClientAlertId,
+  CLIENT_ALERT_DEDUP_MS,
   deleteByOwner,
+  roundStaleClosed,
   MAX_ALERTS,
   // Test seams only.
   _clearMemory: () => memory.clear(),

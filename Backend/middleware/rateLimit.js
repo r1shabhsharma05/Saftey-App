@@ -54,8 +54,36 @@ const baseOptions = {
 // otherwise. The namespace keeps each bucket's counters separate in
 // the shared backend (see createUpstashStore); the SOS bucket keeps
 // the bare namespace, so its existing keys are unchanged.
-const upstashStore = (namespace) =>
-  redisStatus().configured ? { store: createUpstashStore(namespace) } : {};
+// L-25: opts passes through to createUpstashStore —
+// { failClosed: true } makes that limiter refuse (500) instead of
+// passing through when the Upstash backend is down. Only for
+// cost-bearing endpoints (the /predict limiter wires it; see the
+// contract note on upstashStore below) — never for SOS, where a
+// limiter outage must never block an emergency.
+// L-11/L-24 (stacked-limiter headers): express-rate-limit sets the
+// RateLimit-* headers per middleware, last-wins — so on a route
+// with two limiters the response headers describe only the LAST
+// one. The header below therefore reflects the FIRST limiter in
+// each stack, and every limiter that is never first has
+// standardHeaders: false:
+//   SOS stack        sosLimiter (IP) -> sosUserLimiter (user): header = IP SOS bucket.
+//   code stacks      phoneCodeLimiter -> codeLimiter -> trackingLimiter: header = phone bucket.
+//   forgot-password  resetLimiter -> phoneCodeLimiter -> trackingLimiter: header = reset bucket.
+//   guardian verify  phoneCodeLimiter -> trackingLimiter: header = phone bucket.
+// trackingLimiter and codeLimiter are never first anywhere, so they
+// emit no headers at all — a single-limiter tracking read carries
+// no RateLimit headers (observability-only loss; enforcement is
+// unchanged, and no client logic reads them).
+const upstashStore = (namespace, opts) =>
+  redisStatus().configured ? { store: createUpstashStore(namespace, opts) } : {};
+
+// L-25 contract for the /predict limiter (another workstream owns
+// routes/safePlaces.js): create its limiter as
+//   rateLimit({ ...baseOptions, windowMs, limit,
+//               ...upstashStore("predict", { failClosed: true }) })
+// With failClosed, an Upstash outage answers 500 instead of
+// burning paid Places quota unthrottled. The option lives here;
+// the wiring lives there.
 
 // 🚨 SOS alerts: each hit spams the user's Telegram contacts, so a cap
 // must exist — but 5/15min was an emergency hazard: Indian carriers put
@@ -71,11 +99,49 @@ const sosLimiter = rateLimit({
   ...upstashStore(),
 });
 
+// 👤 Per-USER SOS limiter (M-06/N-02): the IP bucket above is
+// NAT-shared and rotation-prone — one account behind rotating IPs
+// can fan out without bound, and one abuser can eat a shared NAT
+// IP's budget for everyone behind it. This second layer keys on
+// the verified JWT user id, so it must run AFTER requireUser (it
+// has no user to key on before then). Same 30/15min ceiling as the
+// IP layer — the DAILY per-user cap (50/day, services/strikes.js,
+// enforced in the route) is the tighter bound over a day; this one stops a
+// 15-minute burst from one account. standardHeaders: false (L-11):
+// it runs second in the SOS stack, so its headers would overwrite
+// the IP bucket's — the response header reflects sosLimiter.
+const sosUserLimiter = rateLimit({
+  ...baseOptions,
+  standardHeaders: false,
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  keyGenerator: (req) => `user:${req.user?.id || "unknown"}`,
+  ...upstashStore("sos-user"),
+});
+
+// 📬 QStash callbacks (M-21): their OWN bucket, separate from the
+// shared 60/min tracking bucket. A flood on any user tracking route
+// must not starve the escalation/retry callbacks (or vice versa) —
+// callbacks are sparse by construction (≤3 retries + 3 ladder
+// steps per alert, plus one daily purge), so 60/min per IP is
+// generous. Only the callback routes mount this; it is never
+// stacked, so its headers stay on.
+const callbackLimiter = rateLimit({
+  ...baseOptions,
+  windowMs: 60 * 1000,
+  limit: 60,
+  ...upstashStore("callbacks"),
+});
+
 // 📡 Live location updates: no client sends these yet, but live tracking
 // legitimately updates every few seconds — 60/min (~1/sec average) is
 // generous while still stopping floods.
+// standardHeaders: false (L-11/L-24) — this limiter is never first
+// in a stack (it always runs after phoneCodeLimiter/resetLimiter),
+// so its headers would overwrite the first limiter's.
 const trackingLimiter = rateLimit({
   ...baseOptions,
+  standardHeaders: false,
   windowMs: 60 * 1000,
   limit: 60,
   ...upstashStore("tracking"),
@@ -94,8 +160,12 @@ const testLimiter = rateLimit({
 // could still burn codes across many guardians. 10/hour per IP is
 // generous for legit re-requests and caps the SMS spend from one
 // address.
+// standardHeaders: false (L-11/L-24) — this limiter always runs
+// after phoneCodeLimiter in its stacks, so its headers would
+// overwrite the phone bucket's.
 const codeLimiter = rateLimit({
   ...baseOptions,
+  standardHeaders: false,
   windowMs: 60 * 60 * 1000,
   limit: 10,
   ...upstashStore("code"),
@@ -113,6 +183,18 @@ const safePlacesLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 30,
   ...upstashStore("safe-places"),
+});
+
+// 🔮 Places prediction (N-03 / L-25): its own bucket, separate from
+// /safe-places and /police/nearest — one IP hammering /predict must not
+// starve the emergency nearest-police lookup (M-21). failClosed: a
+// Places call costs real money, so an Upstash outage answers 500
+// instead of letting an unbounded flood through on per-instance memory.
+const predictLimiter = rateLimit({
+  ...baseOptions,
+  windowMs: 60 * 1000,
+  limit: 30,
+  ...upstashStore("predict", { failClosed: true }),
 });
 
 // 🗺️ Walking-route proxy (D14): same class as /safe-places —
@@ -175,4 +257,22 @@ const voiceLimiter = rateLimit({
   ...upstashStore("voice"),
 });
 
-module.exports = { sosLimiter, trackingLimiter, testLimiter, codeLimiter, safePlacesLimiter, routeLimiter, systemLimiter, phoneCodeLimiter, voiceLimiter };
+// 🔁 Forgot-password sends (M7): the reset link goes to a
+// contact_email the server never verified, so one phone's resets
+// are capped at 10/day — an attacker spamming resets for a victim's
+// number hits the cap instead of flooding their inbox. Per-phone
+// keying (same pattern as phoneCodeLimiter); invalid/missing phone
+// falls back to a per-IP bucket.
+const resetLimiter = rateLimit({
+  ...baseOptions,
+  windowMs: 24 * 60 * 60 * 1000,
+  limit: 10,
+  keyGenerator: (req) => {
+    const phone = normalizePhone(req.body?.phone);
+    if (phone) return `phone:${phone}`;
+    return `reset:invalid:${ipKeyGenerator(req)}`;
+  },
+  ...upstashStore("reset"),
+});
+
+module.exports = { sosLimiter, sosUserLimiter, callbackLimiter, trackingLimiter, testLimiter, codeLimiter, safePlacesLimiter, predictLimiter, routeLimiter, systemLimiter, phoneCodeLimiter, voiceLimiter, resetLimiter };

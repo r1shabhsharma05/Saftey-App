@@ -9,7 +9,7 @@
 // removed in run-3 fix round 2 (1.1/2.1/3.1).
 const express = require("express");
 const { requireUser, owns } = require("../middleware/requireUser");
-const { sosLimiter, trackingLimiter, testLimiter } = require("../middleware/rateLimit");
+const { sosLimiter, sosUserLimiter, callbackLimiter, trackingLimiter, testLimiter } = require("../middleware/rateLimit");
 const {
   isValidLatitude,
   isValidLongitude,
@@ -20,7 +20,7 @@ const {
 const { buildSosMessage } = require("../services/sos");
 const { normalizePhone } = require("../services/sms");
 const { buildBatteryMessage, isBatteryLevelInBand } = require("../services/battery");
-const { isBlocked, recordStrike } = require("../services/strikes");
+const { isBlocked, recordStrike, checkDailyCap, DAILY_SOS_CAP, DAILY_BATTERY_CAP } = require("../services/strikes");
 const {
   deliverAlert,
   receiptsSummary,
@@ -28,8 +28,10 @@ const {
   verifyRetryToken,
   scheduleRetry,
   publicBaseUrl,
+  filterStoredContacts,
   MAX_RETRIES,
 } = require("../services/delivery");
+const { verifyQstashSignature } = require("../services/qstash");
 const { sendTelegramMessage } = require("../services/telegram");
 const {
   ACK_THRESHOLD,
@@ -76,9 +78,12 @@ const safeNotifyGuardians = async (alert, lat, lng) => {
 // 🚨 SOS ALERT
 // Rate-limited (30/15min per IP — see middleware/rateLimit.js for why
 // the ceiling is generous: carrier NAT shares IPs and emergencies get
-// repeat presses) + API-key gated. Coordinates are strictly validated;
-// free-text fields are sanitized before they reach Telegram and logs.
-router.post("/alert", sosLimiter, requireUser, async (req, res) => {
+// repeat presses) + a per-USER limiter after requireUser (M-06: an
+// account behind rotating IPs must not fan out without bound) + a
+// daily per-user cap (N-02, 10/day — services/strikes.js). Coordinates
+// are strictly validated; free-text fields are sanitized before they
+// reach Telegram and logs.
+router.post("/alert", sosLimiter, requireUser, sosUserLimiter, async (req, res) => {
   const { lat, lng } = req.body;
 
   // Reject garbage coordinates (non-numeric, out of range). The app blocks
@@ -104,7 +109,9 @@ router.post("/alert", sosLimiter, requireUser, async (req, res) => {
   // lands); it is sanitized like any field and never logged.
   // Run-2 5.1: every SOS contact phone runs through normalizePhone —
   // an unparseable number is dropped (""), never stored as typed.
-  const contacts = (Array.isArray(req.body.contacts) ? req.body.contacts : [])
+  // N-02: `let`, not `const` — filterStoredContacts below replaces
+  // this list with the stored-contacts subset.
+  let contacts = (Array.isArray(req.body.contacts) ? req.body.contacts : [])
     .slice(0, 10)
     .map((c) => ({
       name: sanitizeText(c?.name, 60),
@@ -121,12 +128,53 @@ router.post("/alert", sosLimiter, requireUser, async (req, res) => {
   const TRIGGER_SOURCES = new Set(["button", "voice", "shake", "duress"]);
   const triggerSource = TRIGGER_SOURCES.has(req.body.triggerSource) ? req.body.triggerSource : "button";
 
+  // M-11 idempotency: the app sends one clientAlertId per SOS
+  // attempt-set (a UUID string). A retry/replay with the same id
+  // returns the original alert instead of creating a second SOS —
+  // a shaky network must not double-alert the family. A non-UUID
+  // value is ignored silently (never 400 an SOS). Dedup runs
+  // BEFORE the daily cap, so a retry never spends the cap.
+  const clientAlertId =
+    typeof req.body.clientAlertId === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.body.clientAlertId)
+      ? req.body.clientAlertId
+      : null;
+  if (clientAlertId) {
+    const existing = await alertStore.findByClientAlertId(req.user.id, clientAlertId);
+    if (existing) {
+      return res.json({ success: true, duplicate: true, alertId: existing.id, state: existing.state, delivery: existing.delivery || null });
+    }
+  }
+
+  // N-02: only the user's SERVER-STORED emergency contacts may
+  // receive this SOS. A body-supplied number that is not in the
+  // emergency_contacts table is dropped silently (never 400 the
+  // whole SOS — the SOS must still fire to the stored contacts).
+  // PushToken-only contacts have no phone to match, so they drop
+  // too. When the DB was actually consulted and contacts were
+  // dropped, that is an abuse signal (M-04): one strike.
+  const stored = await filterStoredContacts(req.user.id, contacts);
+  if (stored.dropped > 0 && stored.verified) {
+    recordStrike(`user:${req.user.id}`, "non-stored-contacts");
+  }
+  contacts = stored.contacts;
+
+  // N-02 daily cap (50 SOS/day/user, services/strikes.js — the WHY
+  // is there): a runaway client or a stolen token must not fan out
+  // forever. A cap hit is an abuse signal (M-04): one strike, no
+  // alert record, 429.
+  if (!checkDailyCap(`user:${req.user.id}`, DAILY_SOS_CAP).allowed) {
+    recordStrike(`user:${req.user.id}`, "sos-cap");
+    audit("alert.blocked_by_cap", { userId: req.user.id, ip: req.ip, meta: { cap: DAILY_SOS_CAP } });
+    return res.status(429).json({ success: false, error: "Daily SOS limit reached. Try again tomorrow." });
+  }
+
   // D23 strikes: an IP with 3 abuse strikes in 24 h is blocked from
   // new SOS for 1 h — refused loudly (403 + audit line), never
   // silently dropped. No alert record is created for a blocked
   // attempt: creating one would count a fake alert that never happened.
   if (isBlocked(`ip:${req.ip}`)) {
-    audit("alert.blocked_by_strikes", { actorKey: req.header("x-api-key"), ip: req.ip });
+    audit("alert.blocked_by_strikes", { userId: req.user.id, ip: req.ip });
     return res.status(403).json({
       success: false,
       error: "SOS temporarily blocked — too many abuse strikes. Try again later.",
@@ -156,7 +204,7 @@ router.post("/alert", sosLimiter, requireUser, async (req, res) => {
     // alert-view link for this exact alert.
     // Run-3 fix round 2 (3.1): owner always from the verified JWT —
     // requireUser guarantees req.user, so ownerId is never null.
-    alert = createAlert({ contactsCount: contacts.length, lat: latNum, lng: lngNum, ownerId: req.user.id });
+    alert = createAlert({ contactsCount: contacts.length, lat: latNum, lng: lngNum, ownerId: req.user.id, clientAlertId });
     // D25/D28: which input fired this SOS (see the allowlist above).
     alert.triggerSource = triggerSource;
     // H3: bind ACKs to the contacts this SOS actually went to — only
@@ -165,7 +213,7 @@ router.post("/alert", sosLimiter, requireUser, async (req, res) => {
     // carries); the raw identifiers are never stored on the alert.
     alert.contactKeys = contacts.map((c) => ackKeyFor({ phone: c.phone, pushToken: c.pushToken }));
     audit("alert.created", {
-      actorKey: req.header("x-api-key"),
+      userId: req.user.id,
       ip: req.ip,
       meta: { alertId: alert.id, contacts: contacts.length, trigger: triggerSource },
     });
@@ -214,7 +262,10 @@ router.post("/alert", sosLimiter, requireUser, async (req, res) => {
     alert.delivery = receipts;
     alert.sent = sent;
     alert.failed = failed;
-    console.log(`📨 SOS for ${name} at ${latNum},${lngNum}: delivery sent=${sent} failed=${failed}`);
+    // M-15: the log line carries the alert id + delivery counts
+    // only — never the victim's name or exact GPS (both are in the
+    // message itself, which is never logged).
+    console.log(`📨 SOS alert ${alert.id}: delivery sent=${sent} failed=${failed}`);
     if (sent === 0) {
       transition(alert, "failed", "all channels failed");
       // D21: guardians are notified even when every contact channel
@@ -223,7 +274,7 @@ router.post("/alert", sosLimiter, requireUser, async (req, res) => {
       alert.retry = await scheduleRetry({ alertId: alert.id, attempt: 1, message, contacts });
       alertStore.save(alert);
       audit("alert.failed", {
-        actorKey: req.header("x-api-key"),
+        userId: req.user.id,
         ip: req.ip,
         meta: { alertId: alert.id, sent, failed, contacts: contacts.length, retryQueued: alert.retry.queued, guardiansNotified: guardianNotify.notified },
       });
@@ -247,7 +298,7 @@ router.post("/alert", sosLimiter, requireUser, async (req, res) => {
     // Audit: counts + contact count only — no PII (names, phones,
     // coordinates, message text) ever lands in an audit line.
     audit("alert.delivered", {
-      actorKey: req.header("x-api-key"),
+      userId: req.user.id,
       ip: req.ip,
       meta: { alertId: alert.id, sent, failed, contacts: contacts.length, guardiansNotified: guardianNotify.notified },
     });
@@ -262,7 +313,7 @@ router.post("/alert", sosLimiter, requireUser, async (req, res) => {
         transition(alert, "failed", "dispatch threw");
         alertStore.save(alert);
         audit("alert.failed", {
-          actorKey: req.header("x-api-key"),
+          userId: req.user.id,
           ip: req.ip,
           meta: { alertId: alert.id },
         });
@@ -294,7 +345,7 @@ router.post("/alert", sosLimiter, requireUser, async (req, res) => {
 // contacts-side page shows the final pin. A final naming an unknown,
 // closed or failed alert is 400 (M5) — it is not a standalone send;
 // a `low` warning names no alert at all.
-router.post("/battery-alert", sosLimiter, requireUser, async (req, res) => {
+router.post("/battery-alert", sosLimiter, requireUser, sosUserLimiter, async (req, res) => {
   const { lat, lng } = req.body;
   if (!isValidLatitude(lat) || !isValidLongitude(lng)) {
     return res.status(400).json({ success: false, error: "Invalid location data" });
@@ -318,7 +369,9 @@ router.post("/battery-alert", sosLimiter, requireUser, async (req, res) => {
   const phone = sanitizeText(req.body.phone, 30) || "Not Provided";
   // Run-2 5.1: every battery-alert contact phone runs through
   // normalizePhone — an unparseable number is dropped, never stored.
-  const contacts = (Array.isArray(req.body.contacts) ? req.body.contacts : [])
+  // N-02: `let` — filterStoredContacts below replaces this list
+  // with the stored-contacts subset (same rule as SOS).
+  let contacts = (Array.isArray(req.body.contacts) ? req.body.contacts : [])
     .slice(0, 10)
     .map((c) => ({
       name: sanitizeText(c?.name, 60),
@@ -327,6 +380,29 @@ router.post("/battery-alert", sosLimiter, requireUser, async (req, res) => {
     }))
     .filter((c) => c.name || c.phone || c.pushToken);
   const alertId = sanitizeText(req.body.alertId, 64);
+
+  // M-04: /battery-alert never checked isBlocked — a strike-blocked
+  // actor could fan out battery warnings without limit. Same
+  // refusal as SOS (403, no record). And the daily per-user
+  // battery cap (10/day, services/strikes.js) + its strike on hit.
+  if (isBlocked(`ip:${req.ip}`) || isBlocked(`user:${req.user.id}`)) {
+    audit("battery.blocked_by_strikes", { userId: req.user.id, ip: req.ip });
+    return res.status(403).json({
+      success: false,
+      error: "Battery alerts temporarily blocked — too many abuse strikes. Try again later.",
+    });
+  }
+  if (!checkDailyCap(`user:${req.user.id}`, DAILY_BATTERY_CAP).allowed) {
+    recordStrike(`user:${req.user.id}`, "battery-cap");
+    audit("battery.blocked_by_cap", { userId: req.user.id, ip: req.ip, meta: { cap: DAILY_BATTERY_CAP } });
+    return res.status(429).json({ success: false, error: "Daily battery-alert limit reached. Try again tomorrow." });
+  }
+  // N-02 (same rule as SOS): only stored emergency contacts.
+  const stored = await filterStoredContacts(req.user.id, contacts);
+  if (stored.dropped > 0 && stored.verified) {
+    recordStrike(`user:${req.user.id}`, "non-stored-contacts");
+  }
+  contacts = stored.contacts;
 
   // M5: kind must match the alert context. A "final" burst is the last
   // gasp of an alert that already went out, so it needs a live
@@ -377,7 +453,7 @@ router.post("/battery-alert", sosLimiter, requireUser, async (req, res) => {
     const receipts = await deliverAlert({ message, contacts });
     const { sent, failed } = receiptsSummary(receipts);
     audit("battery.alert", {
-      actorKey: req.header("x-api-key"),
+      userId: req.user.id,
       ip: req.ip,
       meta: { kind, alertId: alertId || null, sent, failed, contacts: contacts.length },
     });
@@ -448,7 +524,29 @@ router.post("/alert/:id/ack", trackingLimiter, ackAuth, async (req, res) => {
   if (alert.state !== "delivered" && alert.state !== "acked") {
     return res.status(409).json({ success: false, error: "Alert is not awaiting confirmation" });
   }
+  // L-01: the JWT path (no view token) used to accept ANY valid
+  // JWT — any signed-in user could fabricate acks and stop the
+  // escalation while nobody came. The view-token path is unchanged
+  // (the token IS the authorization). On the JWT path the caller
+  // must be the alert's owner, or the ack's identifier must be one
+  // of the contacts this SOS went to (their ack key is in
+  // alert.contactKeys). Legacy alerts with no contactKeys bound
+  // admit the owner only.
+  const token = typeof req.query.token === "string" ? req.query.token : "";
+  const viaViewToken = verifyViewToken(alert.id, token);
   const body = req.body || {};
+  if (!viaViewToken) {
+    const identKey = ackKeyFor({
+      phone: sanitizeText(body.contact || body.phone, 20),
+      pushToken: sanitizeText(body.pushToken, 1024),
+    });
+    const isContactAck =
+      identKey && Array.isArray(alert.contactKeys) && alert.contactKeys.includes(identKey);
+    if (!owns(req, alert.ownerId) && !isContactAck) {
+      audit("alert.ack_denied", { userId: req.user.id, ip: req.ip, meta: { alertId: alert.id } });
+      return res.status(403).json({ success: false, error: "Forbidden" });
+    }
+  }
   const { isNew, counts, rejected } = recordAck(alert, {
     phone: sanitizeText(body.contact || body.phone, 20),
     pushToken: sanitizeText(body.pushToken, 1024),
@@ -467,8 +565,8 @@ router.post("/alert/:id/ack", trackingLimiter, ackAuth, async (req, res) => {
   // contact's browser would dump as raw text. The redirect is only
   // offered when the token that authorized this ack is a valid view
   // token — an API-key ack without one has no page to return to.
-  const token = typeof req.query.token === "string" ? req.query.token : "";
-  if (req.is("application/x-www-form-urlencoded") && verifyViewToken(alert.id, token)) {
+  // (token/viaViewToken were computed above for the L-01 check.)
+  if (req.is("application/x-www-form-urlencoded") && viaViewToken) {
     return res.redirect(303, `/alert/${alert.id}/view?token=${encodeURIComponent(token)}`);
   }
   res.json({ success: true, alertId: alert.id, state: alert.state, ackCount, acked: isNew && counts });
@@ -504,7 +602,7 @@ router.post("/alert/:id/close", trackingLimiter, requireUser, async (req, res) =
   alert.closeReason = reason;
   alertStore.save(alert);
   const strikes = reason === "false-alarm" ? recordStrike(`ip:${req.ip}`, "false-alarm") : 0;
-  audit("alert.closed", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { alertId: alert.id, reason, strikes } });
+  audit("alert.closed", { userId: req.user.id, ip: req.ip, meta: { alertId: alert.id, reason, strikes } });
   return res.json({ success: true, alertId: alert.id, state: "closed" });
 });
 
@@ -543,12 +641,13 @@ const loadAlertGuardian = async (req, res) => {
     res.status(404).json({ success: false, error: "This guardian was not notified for this alert" });
     return null;
   }
-  // Run-3 fix round 2 (3.1): a JWT caller must be either the alert's
-  // owner (the victim) or the notified guardian themselves — anyone
-  // else 403s. A legacy alert (ownerId null) has no known owner, so
-  // the owner half can never pass — only the notified guardian may
-  // respond to it. There is no shared-key compat path anymore.
-  if (req.user.id !== alert.ownerId && req.user.id !== guardian.userId) {
+  // M-09: ONLY the notified guardian themselves may respond.
+  // The old owner branch let the alert's owner act AS any guardian
+  // (accept/decline/post location in their name) — the victim is
+  // not the responder, and a guardian's response must be theirs.
+  // A legacy alert (ownerId null) is unchanged: only the notified
+  // guardian may respond to it. There is no shared-key compat path.
+  if (req.user.id !== guardian.userId) {
     res.status(403).json({ success: false, error: "Forbidden" });
     return null;
   }
@@ -566,11 +665,11 @@ router.post("/alert/:id/guardian/:guardianId/accept", trackingLimiter, requireUs
   try {
     ({ already } = acceptResponse(alert.guardians, guardian.id));
   } catch (err) {
-    audit("guardian.response_denied", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { alertId: alert.id, guardianId: guardian.id } });
+    audit("guardian.response_denied", { userId: req.user.id, ip: req.ip, meta: { alertId: alert.id, guardianId: guardian.id } });
     return res.status(409).json({ success: false, error: err.message });
   }
   alertStore.save(alert);
-  audit("guardian.accepted", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { alertId: alert.id, guardianId: guardian.id, already } });
+  audit("guardian.accepted", { userId: req.user.id, ip: req.ip, meta: { alertId: alert.id, guardianId: guardian.id, already } });
   res.json({ success: true, alertId: alert.id, guardianId: guardian.id, state: "accepted", already });
 });
 
@@ -584,11 +683,11 @@ router.post("/alert/:id/guardian/:guardianId/decline", trackingLimiter, requireU
   try {
     ({ already } = declineResponse(alert.guardians, guardian.id));
   } catch (err) {
-    audit("guardian.response_denied", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { alertId: alert.id, guardianId: guardian.id } });
+    audit("guardian.response_denied", { userId: req.user.id, ip: req.ip, meta: { alertId: alert.id, guardianId: guardian.id } });
     return res.status(409).json({ success: false, error: err.message });
   }
   alertStore.save(alert);
-  audit("guardian.declined", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { alertId: alert.id, guardianId: guardian.id, already } });
+  audit("guardian.declined", { userId: req.user.id, ip: req.ip, meta: { alertId: alert.id, guardianId: guardian.id, already } });
   res.json({ success: true, alertId: alert.id, guardianId: guardian.id, state: "declined", already });
 });
 
@@ -612,7 +711,7 @@ router.post("/alert/:id/guardian/:guardianId/location", trackingLimiter, require
     return res.status(409).json({ success: false, error: err.message });
   }
   alertStore.save(alert);
-  audit("guardian.location_update", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { alertId: alert.id, guardianId: guardian.id } });
+  audit("guardian.location_update", { userId: req.user.id, ip: req.ip, meta: { alertId: alert.id, guardianId: guardian.id } });
   const distanceKm =
     Number.isFinite(alert.lat) && Number.isFinite(alert.lng)
       ? Math.round(haversineKm(alert.lat, alert.lng, pin.lat, pin.lng) * 10) / 10
@@ -665,18 +764,24 @@ router.post("/alert/:id/message", trackingLimiter, requireUser, async (req, res)
     return res.status(status).json({ success: false, error: err.message });
   }
   alertStore.save(alert);
-  audit("guardian.message", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { alertId: alert.id, key } });
+  audit("guardian.message", { userId: req.user.id, ip: req.ip, meta: { alertId: alert.id, key } });
   res.json({ success: true, alertId: alert.id, message });
 });
 
 // 🪜 ESCALATION CALLBACK (QStash — D10)
 //
-// Auth is the HMAC token over (alertId, step) keyed by API_SECRET
+// Auth is TWO layers: the Upstash-Signature JWT over the exact
+// request body (M-08 — services/qstash.js verifyQstashSignature;
+// skipped with a loud warning only while the signing keys are
+// unconfigured, PARTIAL until the owner sets them) AND the HMAC
+// token over (alertId, step) keyed by API_SECRET
 // (services/escalation.js), the same pattern as /delivery-retry:
-// QStash cannot carry a user JWT. The message + contacts
-// re-sent here are the STORED originals from SOS time (L5 twin),
-// not the callback body's copy — the body is only a legacy fallback
-// for alerts created before the stored fields existed. Idempotent
+// QStash cannot carry a user JWT. The message + contacts re-sent
+// here are the STORED originals from SOS time (L5 twin) — the
+// callback body carries NO message/contacts anymore (L-07/M-08):
+// a token holder could otherwise rewrite the SOS text and its
+// recipients. An alert with no stored message/contacts fails
+// closed (400) instead of falling back to body text. Idempotent
 // per step: a QStash redelivery of a step that already ran — or is
 // still running (M6 reservation) — returns ignored:true instead of
 // re-firing — re-sending an SOS because a queue redelivered would be
@@ -684,26 +789,21 @@ router.post("/alert/:id/message", trackingLimiter, requireUser, async (req, res)
 // have ACKed, when the alert closed, or when it is not in a live
 // state (a failed alert belongs to the D4 retry chain, not this
 // ladder).
-router.post("/escalate", trackingLimiter, async (req, res) => {
+router.post("/escalate", callbackLimiter, async (req, res) => {
   const alertId = typeof req.body.alertId === "string" ? req.body.alertId : "";
   const step = req.body.step;
-  const jobPhones = req.body.contacts;
-  const contacts = Array.isArray(jobPhones)
-    ? jobPhones.slice(0, 10).map((p) => (typeof p === "string" ? p.slice(0, 20) : ""))
-    : [];
-  const jobTokens = req.body.pushTokens;
-  const pushTokens = Array.isArray(jobTokens)
-    ? jobTokens.slice(0, 10).map((t) => (typeof t === "string" ? t.slice(0, 1024) : ""))
-    : [];
-  if (!alertId || !Number.isInteger(step) || !ESCALATION_STEPS.some((s) => s.step === step) ||
-      (jobPhones !== undefined && !Array.isArray(jobPhones)) ||
-      (jobTokens !== undefined && !Array.isArray(jobTokens))) {
+  if (!alertId || !Number.isInteger(step) || !ESCALATION_STEPS.some((s) => s.step === step)) {
     return res.status(400).json({ success: false, error: "Invalid escalation job" });
   }
-  // Run-2 5.1: callback-body phones run through normalizePhone too.
-  const jobContacts = contacts
-    .map((phone, i) => ({ phone: normalizePhone(phone), pushToken: pushTokens[i] || "" }))
-    .filter((c) => c.phone || c.pushToken);
+  // M-08: Upstash-Signature first — the body HMAC below proves the
+  // job was minted by us, the signature proves the CALL came from
+  // QStash. A missing/invalid signature with keys configured is a
+  // 401; with keys absent the call proceeds (loud warning, PARTIAL).
+  const sig = await verifyQstashSignature(req, { path: "/escalate", base: publicBaseUrl() });
+  if (!sig.ok && !sig.skipped) {
+    audit("escalation.denied", { ip: req.ip, meta: { alertId, step, reason: sig.reason } });
+    return res.status(401).json({ success: false, error: "Invalid QStash signature" });
+  }
   if (!verifyEscalationToken(alertId, step, req.body.token)) {
     audit("escalation.denied", { ip: req.ip, meta: { alertId, step } });
     return res.status(401).json({ success: false, error: "Invalid escalation token" });
@@ -712,15 +812,16 @@ router.post("/escalate", trackingLimiter, async (req, res) => {
   if (!alert) {
     return res.status(404).json({ success: false, error: "Alert not found" });
   }
-  // L5 twin: re-send the STORED original message/contacts, not the
-  // body-supplied ones (same flaw class as /delivery-retry). Legacy
-  // alerts fall back to the callback body's copy.
-  const storedMessage = typeof alert.sosMessage === "string" ? alert.sosMessage : "";
-  const storedContacts =
-    Array.isArray(alert.sosContacts) && alert.sosContacts.length > 0 ? alert.sosContacts : null;
-  const message = storedMessage || (typeof req.body.message === "string" ? req.body.message : "");
-  const escContacts = storedContacts || jobContacts;
-  if (!message || message.length > 4000) {
+  // L5 twin, fail-closed (M-08): re-send the STORED original
+  // message/contacts only. No body fallback remains — an alert
+  // without a stored message, or whose contacts were never stored
+  // (not an array at all — created before the stored fields
+  // existed), is a 400, not an invitation to supply replacements
+  // in the body. An EMPTY stored list is legitimate, not missing:
+  // a zero-contact SOS still fires Telegram, so its retry must too.
+  const message = typeof alert.sosMessage === "string" ? alert.sosMessage : "";
+  const escContacts = Array.isArray(alert.sosContacts) ? alert.sosContacts : null;
+  if (!message || message.length > 4000 || !escContacts) {
     return res.status(400).json({ success: false, error: "Invalid escalation job" });
   }
   const ackCount = countingAcks(alert).length;
@@ -849,7 +950,7 @@ const renderAlertPage = (alert, token) => {
   const hasFix = Number.isFinite(lat) && Number.isFinite(lng);
   const at = escapeHtml(alert.locationAt || alert.updatedAt || "");
   const state = escapeHtml(alert.state || "");
-  const ackCount = (alert.acks || []).length;
+  const ackCount = countingAcks(alert).length;
   const canAck = alert.state === "delivered" || alert.state === "acked";
   // D21: counts + nearest accepted distance only — a guardian's exact
   // pin never reaches this token-authenticated page (the victim's
@@ -945,41 +1046,33 @@ router.get("/alert/:id/location", trackingLimiter, async (req, res) => {
 });
 
 // 🔁 DELIVERY RETRY (QStash callback — D4)
-// Auth is NOT requireUser: QStash cannot carry a user JWT,
-// so the job body carries an HMAC token over (alertId, attempt) keyed
-// by API_SECRET (services/delivery.js). A bad token is a 401 and an
-// audit line; a missing/unknown alert is a 404. Rate-limited like a
-// tracking read — retries are sparse by construction (max 3 per alert).
-// Idempotent: only a "failed" alert retries. A duplicate QStash
-// delivery (or a retry arriving after a later success) returns 200
-// with ignored:true instead of re-firing the alert — re-sending an SOS
-// because a queue redelivered would be a false alarm to every contact.
-router.post("/delivery-retry", trackingLimiter, async (req, res) => {
+// Auth is NOT requireUser: QStash cannot carry a user JWT, so the
+// job body carries an HMAC token over (alertId, attempt) keyed by
+// API_SECRET (services/delivery.js) AND the Upstash-Signature JWT
+// (M-08 — services/qstash.js; skipped with a loud warning only
+// while the signing keys are unconfigured, PARTIAL until the owner
+// sets them). A bad token/signature is a 401 and an audit line; a
+// missing/unknown alert is a 404. Rate-limited on its own callback
+// bucket (M-21) — retries are sparse by construction (max 3 per
+// alert). The retry re-sends the STORED original message/contacts
+// (L5) — the body carries none anymore (L-07/M-08); an alert
+// without them fails closed (400). Idempotent: only a "failed"
+// alert retries. A duplicate QStash delivery (or a retry arriving
+// after a later success) returns 200 with ignored:true instead of
+// re-firing the alert — re-sending an SOS because a queue
+// redelivered would be a false alarm to every contact.
+router.post("/delivery-retry", callbackLimiter, async (req, res) => {
   const alertId = typeof req.body.alertId === "string" ? req.body.alertId : "";
   const attempt = req.body.attempt;
-  const message = typeof req.body.message === "string" ? req.body.message : "";
-  // D7: retry jobs carry contact phones (strings only, no names) so a
-  // retry can re-fire SMS. Strictly typed like the rest of the job:
-  // an array of ≤10 short strings, anything else is a 400. D9: push
-  // tokens ride in a parallel array, paired BY INDEX with the phones
-  // (see scheduleRetry) — a token without a phone still re-fires push.
-  const jobPhones = req.body.contacts;
-  const contacts = Array.isArray(jobPhones)
-    ? jobPhones.slice(0, 10).map((p) => (typeof p === "string" ? p.slice(0, 20) : ""))
-    : [];
-  const jobTokens = req.body.pushTokens;
-  const pushTokens = Array.isArray(jobTokens)
-    ? jobTokens.slice(0, 10).map((t) => (typeof t === "string" ? t.slice(0, 1024) : ""))
-    : [];
-  if (!alertId || !Number.isInteger(attempt) || attempt < 1 || attempt > MAX_RETRIES ||
-      (jobPhones !== undefined && !Array.isArray(jobPhones)) ||
-      (jobTokens !== undefined && !Array.isArray(jobTokens))) {
+  if (!alertId || !Number.isInteger(attempt) || attempt < 1 || attempt > MAX_RETRIES) {
     return res.status(400).json({ success: false, error: "Invalid retry job" });
   }
-  // Run-2 5.1: callback-body phones run through normalizePhone too.
-  const retryContacts = contacts
-    .map((phone, i) => ({ phone: normalizePhone(phone), pushToken: pushTokens[i] || "" }))
-    .filter((c) => c.phone || c.pushToken);
+  // M-08: Upstash-Signature first (see /escalate for the reasoning).
+  const sig = await verifyQstashSignature(req, { path: "/delivery-retry", base: publicBaseUrl() });
+  if (!sig.ok && !sig.skipped) {
+    audit("delivery.retry_denied", { ip: req.ip, meta: { alertId, attempt, reason: sig.reason } });
+    return res.status(401).json({ success: false, error: "Invalid QStash signature" });
+  }
   if (!verifyRetryToken(alertId, attempt, req.body.token)) {
     audit("delivery.retry_denied", { ip: req.ip, meta: { alertId, attempt } });
     return res.status(401).json({ success: false, error: "Invalid retry token" });
@@ -991,18 +1084,15 @@ router.post("/delivery-retry", trackingLimiter, async (req, res) => {
   if (alert.state !== "failed") {
     return res.json({ success: true, ignored: true, state: alert.state });
   }
-  // L5: re-send the STORED original message/contacts, not the
-  // body-supplied ones — a leaked token must not let anyone rewrite
-  // an SOS into arbitrary text to arbitrary numbers. Legacy alerts
-  // (created before the stored fields) fall back to the callback
-  // body's copy, which scheduleRetry wrote at SOS time; that fallback
-  // dies with those alerts.
-  const storedMessage = typeof alert.sosMessage === "string" ? alert.sosMessage : "";
-  const storedContacts =
-    Array.isArray(alert.sosContacts) && alert.sosContacts.length > 0 ? alert.sosContacts : null;
-  const resendMessage = storedMessage || message;
-  const resendContacts = storedContacts || retryContacts;
-  if (!resendMessage || resendMessage.length > 4000) {
+  // L5, fail-closed (M-08): re-send the STORED original
+  // message/contacts only — no body fallback remains. An alert
+  // without a stored message, or whose contacts were never stored
+  // (not an array at all), is a 400. An EMPTY stored list is
+  // legitimate, not missing: a zero-contact SOS still fires
+  // Telegram, so its retry must too.
+  const resendMessage = typeof alert.sosMessage === "string" ? alert.sosMessage : "";
+  const resendContacts = Array.isArray(alert.sosContacts) ? alert.sosContacts : null;
+  if (!resendMessage || resendMessage.length > 4000 || !resendContacts) {
     return res.status(400).json({ success: false, error: "Invalid retry job" });
   }
   // L5 single-use: each attempt fires at most once. The check runs
@@ -1129,6 +1219,8 @@ const testAlertGate = (req, res, next) => {
   // silently re-expose a debug endpoint.
   if (process.env.ENABLE_TEST_ALERT !== "1") {
     // Audit the probe: someone is knocking on a debug endpoint.
+    // actorKey stays here (L-02): this gate runs BEFORE requireUser,
+    // so req.user does not exist yet — userId would throw.
     audit("test_alert.denied", { actorKey: req.header("x-api-key"), ip: req.ip });
     return res.status(404).json({ success: false, error: "Not found" });
   }
@@ -1150,7 +1242,7 @@ router.post("/test-alert", testAlertGate, testLimiter, requireUser, async (req, 
       // success. Details stay in the server logs, never the response.
       console.log(`❌ TEST ALERT FAILED for all recipients (failed=${failed})`);
       audit("test_alert.failed", {
-        actorKey: req.header("x-api-key"),
+        userId: req.user.id,
         ip: req.ip,
         meta: { failed },
       });
@@ -1158,7 +1250,7 @@ router.post("/test-alert", testAlertGate, testLimiter, requireUser, async (req, 
     }
     console.log("✅ TEST ALERT SENT");
     audit("test_alert.sent", {
-      actorKey: req.header("x-api-key"),
+      userId: req.user.id,
       ip: req.ip,
       meta: { sent },
     });

@@ -57,6 +57,10 @@ const seedDelivered = () => {
   const alert = createAlert({ contactsCount: 2, ownerId: "test-user" });
   transition(alert, "dispatching");
   transition(alert, "delivered");
+  // M-08: the escalation callbacks re-send the STORED originals and
+  // fail closed without them — a seeded alert needs them too.
+  alert.sosMessage = "🚨 SOS test message";
+  alert.sosContacts = [{ phone: "+919999999999" }, { phone: "+918888888888" }];
   alert.delivery = [
     { channel: "telegram", state: "delivered", sent: 1, failed: 0, attempts: 1 },
     { channel: "sms", state: "failed", sent: 0, failed: 1, attempts: 1, reason: "channel-not-configured" },
@@ -101,8 +105,10 @@ test("ack: view-token ack counts, dedupes, reaches threshold, closed → 410", a
   assert.equal((await second.json()).ackCount, 2);
   const read = await fetch(`${base}/alert/${alert.id}`, { headers: { Authorization: bearer() } });
   const readBody = await read.json();
-  assert.equal(readBody.alert.acks.length, 2);
-  assert.ok(!JSON.stringify(readBody.alert.acks).includes("99999"), "no raw phone in stored acks");
+  // L-05: the public shape carries ackCount, never the raw ack keys.
+  assert.equal(readBody.alert.ackCount, 2);
+  assert.ok(!("acks" in readBody.alert), "raw ack keys never leave in the public shape");
+  assert.ok(!JSON.stringify(readBody.alert).includes("99999"), "no raw phone in the public shape");
   alert.state = "closed";
   alertStore.save(alert);
   const closed = await ack(alert.id, {}, { token });
@@ -127,7 +133,7 @@ test("ack: API-key path works, and the view-page form posts back to the page", a
   assert.equal(form.status, 303);
   assert.ok(String(form.headers.get("location")).includes(`/alert/${alert.id}/view?token=`));
   const read = await fetch(`${base}/alert/${alert.id}`, { headers: { Authorization: bearer() } });
-  assert.equal((await read.json()).alert.acks.length, 2);
+  assert.equal((await read.json()).alert.ackCount, 2);
 });
 
 test("ack binding (H3): SOS stores contactKeys; only those contacts count, strangers 400, anonymous never counts", async () => {

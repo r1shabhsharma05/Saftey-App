@@ -37,13 +37,16 @@ router.get("/police/nearest", safePlacesLimiter, async (req, res) => {
         timeZone = undefined;
       }
     }
-    const { data, source } = await lookupSafePlaces(lat, lng, { timeZone });
+    const { data, cached, source } = await lookupSafePlaces(lat, lng, { timeZone });
     const station = nearestPoliceStation(data.elements, lat, lng);
     // Cache tier is header-only, same as /safe-places.
     res.set("X-SafePlaces-Cache", source);
     return res.json({
       station,
       emergencyNumber: EMERGENCY_NUMBER,
+      // L-09: served-from-cache is labelled in the body, same as
+      // /safe-places — a stale station list never renders as live.
+      cached,
       // No station within 20 km is an honest empty, never a fake one —
       // the SOS screen still shows the 112 button (see utils/police.ts).
       ...(station ? {} : { reason: "no-police-station-nearby" }),

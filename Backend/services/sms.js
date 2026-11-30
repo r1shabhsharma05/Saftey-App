@@ -46,10 +46,118 @@ const smsConfig = () => ({
   from: (process.env.HTTPSMS_FROM || "").trim(),
 });
 
-// Config-status for /health — booleans only, never secret values.
+// L-06: "configured" used to mean only "key + from are set" —
+// while SMS was dead because no gateway phone was linked in the
+// httpSMS dashboard. smsStatus() now reports the gateway liveness
+// the probe last saw, cached ~5 min (a live probe on every call
+// would add a round-trip to every SMS send):
+//   { configured, gatewayPhone, checkedAt, probe }
+//   gatewayPhone: true  = at least one phone is registered to the
+//     account (SMS can work); false = the account has NO phone
+//     (SMS cannot work — the actual live blocker); null = the
+//     probe has never run or could not reach httpSMS (unknown,
+//     never reported as healthy).
+//   probe: "ok" | "no-gateway-phone" | "not-configured" |
+//     "unreachable" | "invalid-key" | "unknown".
+// The probe is a GET on the httpSMS phones list (the account's
+// registered gateway phones) with a short timeout; it never logs
+// the key. refreshSmsStatus() runs the probe (tests + the health
+// surface call it); smsStatus() stays sync and returns the cache.
+const HTTPSMS_PHONES_URL = "https://api.httpsms.com/v1/phones";
+const SMS_STATUS_CACHE_MS = 5 * 60 * 1000;
+let smsStatusCache = { at: 0, status: null };
+
+const refreshSmsStatus = async ({ fetchImpl = fetch } = {}) => {
+  const { apiKey, from } = smsConfig();
+  if (!apiKey || !from) {
+    smsStatusCache = {
+      at: Date.now(),
+      status: { configured: false, gatewayPhone: null, checkedAt: null, probe: "not-configured" },
+    };
+    return smsStatusCache.status;
+  }
+  try {
+    const res = await fetchImpl(HTTPSMS_PHONES_URL, {
+      method: "GET",
+      headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      smsStatusCache = {
+        at: Date.now(),
+        status: { configured: false, gatewayPhone: null, checkedAt: new Date().toISOString(), probe: "invalid-key" },
+      };
+      return smsStatusCache.status;
+    }
+    if (!res.ok) {
+      // Fail OPEN on a transient failure: an httpSMS outage must
+      // not flip the send gate off (the send itself is the live
+      // test). Only a positive "no phone" / "invalid key" closes it.
+      smsStatusCache = {
+        at: Date.now(),
+        status: { configured: true, gatewayPhone: null, checkedAt: new Date().toISOString(), probe: "unreachable" },
+      };
+      return smsStatusCache.status;
+    }
+    const data = await res.json().catch(() => null);
+    const phones = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : null;
+    if (!phones) {
+      smsStatusCache = {
+        at: Date.now(),
+        status: { configured: true, gatewayPhone: null, checkedAt: new Date().toISOString(), probe: "unknown" },
+      };
+      return smsStatusCache.status;
+    }
+    const hasPhone = phones.length > 0;
+    smsStatusCache = {
+      at: Date.now(),
+      status: {
+        configured: hasPhone,
+        gatewayPhone: hasPhone,
+        checkedAt: new Date().toISOString(),
+        probe: hasPhone ? "ok" : "no-gateway-phone",
+      },
+    };
+    return smsStatusCache.status;
+  } catch {
+    smsStatusCache = {
+      at: Date.now(),
+      status: { configured: true, gatewayPhone: null, checkedAt: new Date().toISOString(), probe: "unreachable" },
+    };
+    return smsStatusCache.status;
+  }
+};
+
+// Config-status — booleans only, never secret values. The shape
+// is probe-aware (L-06): `configured` is false ONLY when SMS is
+// positively known not to work (no key/from, no gateway phone on
+// the account, invalid key). When liveness is merely unknown —
+// probe never ran, or httpSMS unreachable — configured stays true
+// (key + from set) and gatewayPhone is null: the send gate in
+// sendSmsAlert / the code routes must fail OPEN on an unknown
+// probe, or a transient httpSMS outage would block OTP sends.
+// The first smsStatus() call with a key set kicks off a
+// background probe (fire-and-forget, cached ~5 min), so the
+// "unknown" window is one probe round-trip, not forever.
+let smsProbeInFlight = false;
 const smsStatus = () => {
   const { apiKey, from } = smsConfig();
-  return { configured: Boolean(apiKey && from) };
+  if (!apiKey || !from) {
+    return { configured: false, gatewayPhone: null, checkedAt: null, probe: "not-configured" };
+  }
+  if (smsStatusCache.status && Date.now() - smsStatusCache.at < SMS_STATUS_CACHE_MS) {
+    return smsStatusCache.status;
+  }
+  if (!smsProbeInFlight) {
+    smsProbeInFlight = true;
+    refreshSmsStatus()
+      .catch(() => {})
+      .finally(() => {
+        smsProbeInFlight = false;
+      });
+  }
+  if (smsStatusCache.status) return smsStatusCache.status;
+  return { configured: true, gatewayPhone: null, checkedAt: null, probe: "unknown" };
 };
 
 // One SMS to one recipient. Never throws: every failure mode returns a
@@ -117,4 +225,4 @@ const sendSmsAlert = async ({ message, contacts = [], fetchImpl = fetch } = {}) 
   return out;
 };
 
-module.exports = { normalizePhone, smsStatus, sendSms, sendSmsAlert };
+module.exports = { normalizePhone, smsStatus, refreshSmsStatus, sendSms, sendSmsAlert, _resetSmsStatusCache: () => { smsStatusCache = { at: 0, status: null }; } };

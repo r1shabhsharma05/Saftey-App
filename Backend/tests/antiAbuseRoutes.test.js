@@ -234,6 +234,10 @@ test("GET /admin/audit: configured → 200 newest-first, limit clamped", async (
   process.env.ADMIN_USER_IDS = "admin-1";
   process.env.SUPABASE_URL = "https://example.supabase.co";
   process.env.SUPABASE_SERVICE_ROLE_KEY = "d23-test-key";
+  // JWT verification needs the anon key too (verifyUserToken is
+  // anon-only since L-22) — without it the route 401s before the
+  // audit read runs.
+  process.env.SUPABASE_ANON_KEY = "anon-key";
   _setDbTransport(async (call) => {
     seenUrls.push(call.url);
     return { data: rows };
@@ -257,6 +261,7 @@ test("GET /admin/audit: configured → 200 newest-first, limit clamped", async (
     _setAuthTransport(null);
     delete process.env.ADMIN_USER_IDS;
     delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_ANON_KEY;
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     _setDbTransport(null);
   }

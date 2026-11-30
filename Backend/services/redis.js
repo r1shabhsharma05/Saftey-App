@@ -172,7 +172,17 @@ const checkRateLimit = async (key, limit, windowSec) => {
 // (rl:) so limiter buckets never collide with cache/GEO keys.
 // decrement/resetKey exist because the Store interface offers them;
 // the request path never calls them (no skip* options are enabled).
-const createUpstashStore = (namespace) => {
+//
+// L-25 failClosed: by default the store FAILS OPEN — an Upstash
+// outage returns totalHits 0 (under any limit) so an SOS is never
+// blocked by limiter infrastructure. For COST-bearing endpoints
+// that must not burn quota while the limiter is down, pass
+// { failClosed: true }: a backend error then THROWS from
+// increment, and express-rate-limit (passOnStoreError: false by
+// default) turns that into a 500 — the request does not proceed,
+// so no quota burns. Callers opt in per limiter via
+// rateLimit.js's upstashStore(namespace, { failClosed: true }).
+const createUpstashStore = (namespace, { failClosed = false } = {}) => {
   let limit = 0;
   let windowMs = 0;
   // (NV1) A namespace isolates one limiter's counters inside the shared
@@ -192,14 +202,21 @@ const createUpstashStore = (namespace) => {
       // never be blocked by limiter infrastructure (totalHits 0 = under
       // any limit). The outage is logged, not hidden.
       try {
-        if (!limit || !windowMs) return { totalHits: 0, resetTime: new Date() };
+        if (!limit || !windowMs) {
+          if (failClosed) throw new Error("Upstash rate-limit store not initialized");
+          return { totalHits: 0, resetTime: new Date() };
+        }
         const verdict = await checkRateLimit(`${prefix}${key}`, limit, Math.ceil(windowMs / 1000));
-        if (!verdict) return { totalHits: 0, resetTime: new Date(Date.now() + windowMs) };
+        if (!verdict) {
+          if (failClosed) throw new Error("Upstash rate-limit backend unavailable");
+          return { totalHits: 0, resetTime: new Date(Date.now() + windowMs) };
+        }
         // resetTime is header-only precision: the true reset is the Redis
         // TTL set on the window's first hit, which the library never
         // sees. Window enforcement itself is exact (TTL expiry).
         return { totalHits: verdict.count, resetTime: new Date(Date.now() + windowMs) };
       } catch (err) {
+        if (failClosed) throw err;
         console.log("❌ Upstash store increment failed, failing open:", err.message);
         return { totalHits: 0, resetTime: new Date() };
       }

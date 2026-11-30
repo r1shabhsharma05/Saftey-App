@@ -39,6 +39,44 @@ const recordStrike = (actor, reason, { nowMs = Date.now() } = {}) => {
   return list.length;
 };
 
+// Daily per-actor caps (N-02/M-06): one SOS may fan out to 10
+// contacts, so the SOS ceiling is per USER (JWT id), not per IP —
+// an IP bucket is NAT-shared and rotation-prone, and no IP cap
+// stops one account fanning out from many IPs. 10 SOS/day/user is
+// generous for a real emergency (a panicking user re-presses; a
+// battery warning is a separate bucket below) and bounds the
+// paid-message spend one account can cause. A cap hit is a rate
+// signal, not a strike by itself — but the ROUTE records a strike
+// for it (M-04), so repeat cap-hitters escalate into the strike
+// block above. Per-instance memory only, like strikes: without a
+// shared store a flood spread across cold starts gets 50/day per
+// instance — stated here, not hidden.
+//
+// WHY 50, not 10: the suite encodes 30 SOS/15 min as a legitimate
+// burst (simulation.test.js: the 31st SOS in 15 min is refused —
+// the first 30 MUST succeed), and a panicking user re-presses SOS.
+// A daily cap below that burst would refuse SOS #11 of a burst the
+// 15-minute limiter explicitly allows. 50/day/user still bounds a
+// runaway client or stolen token to 50 fan-outs a day (each to ≤10
+// stored contacts only, N-02) — the 15-minute limiters bound the
+// burst, this bounds the day.
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DAILY_SOS_CAP = 50;
+const DAILY_BATTERY_CAP = 10;
+const dailyHits = new Map(); // actor -> [epoch ms]
+
+const checkDailyCap = (actor, limit, { nowMs = Date.now(), windowMs = DAY_MS } = {}) => {
+  if (!validActor(actor)) return { allowed: true, used: 0 };
+  const kept = (dailyHits.get(actor) || []).filter((t) => t > nowMs - windowMs);
+  if (kept.length >= limit) {
+    dailyHits.set(actor, kept);
+    return { allowed: false, used: kept.length };
+  }
+  kept.push(nowMs);
+  dailyHits.set(actor, kept);
+  return { allowed: true, used: kept.length };
+};
+
 const strikeCount = (actor, { nowMs = Date.now() } = {}) => {
   if (!validActor(actor)) return 0;
   return prune(actor, nowMs).length;
@@ -58,10 +96,17 @@ module.exports = {
   STRIKE_WINDOW_MS,
   STRIKE_LIMIT,
   BLOCK_MS,
+  DAY_MS,
+  DAILY_SOS_CAP,
+  DAILY_BATTERY_CAP,
   recordStrike,
   strikeCount,
   isBlocked,
   blockedUntilMs,
+  checkDailyCap,
   // Test seam only.
-  _reset: () => strikes.clear(),
+  _reset: () => {
+    strikes.clear();
+    dailyHits.clear();
+  },
 };

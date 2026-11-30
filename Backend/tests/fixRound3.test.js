@@ -151,7 +151,7 @@ const get = (path, headers = HEADERS) =>
   }));
 
 const auditEntry = (action) => auditLines.map((l) => JSON.parse(l)).find((e) => e.action === action);
-const recoverCalls = () => authCalls.filter((c) => c.url.includes("/auth/v1/recover")).length;
+const generateLinkCalls = () => authCalls.filter((c) => c.url.includes("/auth/v1/admin/generate_link")).length;
 
 // --- 6.3: forgot-password Turnstile ---
 
@@ -162,7 +162,7 @@ test("POST /auth/forgot-password: Turnstile configured + missing token → 400, 
   const res = await post("/auth/forgot-password", { phone: "+919876543231" }, { "Content-Type": "application/json" });
   assert.equal(res.status, 400);
   assert.equal(res.body.error, "Human verification failed — please try again");
-  assert.equal(recoverCalls(), 0);
+  assert.equal(generateLinkCalls(), 0);
   assert.equal(dbCalls.some((c) => c.url.includes("/profiles?")), false);
 });
 
@@ -181,7 +181,7 @@ test("POST /auth/forgot-password: Turnstile configured + valid token → generic
     const res = await post("/auth/forgot-password", { phone: "+919876543232", turnstileToken: "valid-token" }, { "Content-Type": "application/json" });
     assert.equal(res.status, 200);
     assert.deepEqual(res.body, GENERIC);
-    assert.equal(recoverCalls(), 1);
+    assert.equal(generateLinkCalls(), 1);
   } finally {
     global.fetch = realFetch;
   }
@@ -193,7 +193,7 @@ test("POST /auth/forgot-password: Turnstile unset → fail-open generic 200, res
   const res = await post("/auth/forgot-password", { phone: "+919876543233" }, { "Content-Type": "application/json" });
   assert.equal(res.status, 200);
   assert.deepEqual(res.body, GENERIC);
-  assert.equal(recoverCalls(), 1);
+  assert.equal(generateLinkCalls(), 1);
 });
 
 // --- 6.1: guardian request-code per-guardian limiter ---

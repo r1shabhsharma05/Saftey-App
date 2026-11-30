@@ -135,12 +135,33 @@ const deleteByOwner = (ownerId) => {
   return removed;
 };
 
+// Retention purge (N-05, 2026-11-30): drops finished journeys
+// (arrived/cancelled) older than journeyDays from instance memory.
+// Postgres rows are deleted by retention.js; without this, a stale
+// in-memory journey re-saved after the purge would re-insert the
+// row with its full polyline. An 'active' journey is never
+// dropped — it may be a trip planned weeks ahead.
+const deleteStaleFinished = (journeyDays, nowMs = Date.now()) => {
+  const days = typeof journeyDays === "number" && Number.isFinite(journeyDays) && journeyDays > 0 ? journeyDays : 30;
+  const cutoff = nowMs - days * 24 * 60 * 60 * 1000;
+  let removed = 0;
+  for (const j of [...memory.values()]) {
+    if (j.state !== "arrived" && j.state !== "cancelled") continue;
+    const created = Date.parse(j.createdAt);
+    if (Number.isNaN(created) || created >= cutoff) continue;
+    memory.delete(j.id);
+    removed += 1;
+  }
+  return removed;
+};
+
 module.exports = {
   save,
   get,
   toPublic,
   toView,
   deleteByOwner,
+  deleteStaleFinished,
   MAX_JOURNEYS,
   // Test seams only.
   _clearMemory: () => memory.clear(),

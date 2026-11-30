@@ -70,7 +70,7 @@ const sendWhatsApp = async ({ to, fetchImpl = fetch } = {}) => {
   }
   try {
     const res = await fetchImpl(
-      `https://graph.facebook.com/v23.0/${phoneNumberId}/messages`,
+      `https://graph.facebook.com/v23.0/${encodeURIComponent(phoneNumberId)}/messages`,
       {
         method: "POST",
         headers: {

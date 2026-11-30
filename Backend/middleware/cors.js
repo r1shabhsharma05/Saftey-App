@@ -28,7 +28,10 @@ const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || "")
 module.exports = cors({
   // `false` disables CORS entirely — no Access-Control-* headers emitted.
   origin: allowedOrigins.length > 0 ? allowedOrigins : false,
-  methods: ["GET", "POST", "OPTIONS"],
+  // H4/L3: DELETE is a real method on this API (DELETE
+  // /auth/account) — without it the preflight fails and web account
+  // deletion breaks even after the allowlist is set.
+  methods: ["GET", "POST", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
   maxAge: 600,
 });

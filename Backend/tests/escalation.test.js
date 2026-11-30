@@ -169,9 +169,10 @@ test("scheduleEscalation: three QStash jobs with delays, dedup ids and HMAC bodi
   assert.ok(jobs[0].url.endsWith("/escalate"));
   assert.equal(jobs[0].body.alertId, "alert-1");
   assert.equal(jobs[0].body.step, 1);
-  assert.equal(jobs[0].body.message, "SOS");
-  assert.deepEqual(jobs[0].body.contacts, ["+919999999999"]);
-  assert.deepEqual(jobs[0].body.pushTokens, ["tok"]);
+  // L-07/M-08: the job body carries ids + token ONLY — the message,
+  // phones and push tokens stay in storage for the callback to
+  // re-read; a leaked job body must not rewrite the SOS.
+  assert.deepEqual(Object.keys(jobs[0].body).sort(), ["alertId", "step", "token"]);
   assert.equal(verifyEscalationToken("alert-1", 1, jobs[0].body.token), true);
 });
 

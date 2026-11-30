@@ -24,14 +24,16 @@ const riskRoutes = require("./routes/risk");
 const app = express();
 
 // 🔒 Security headers. CSP off — DELIBERATE (10.1, recorded here,
-// not silently enabled): this is a JSON API, no HTML is served, so
-// there is no content for a Content-Security-Policy to protect; the
-// run-3 audit confirms CSP-off-by-design. helmet still sets
-// X-Content-Type-Options, X-Frame-Options and Referrer-Policy, and
-// Permissions-Policy is set explicitly below (helmet has no default
-// for it). Backend/vercel.json mirrors the same four headers with
-// the SAME values as a second layer — helmet is the authoritative
-// layer; the values are identical, so there is no conflict.
+// not silently enabled): this is a JSON API, and the only HTML it
+// serves is the two contacts-side pages (GET /alert/:id/view and
+// GET /journey/:id/view), which set their own restrictive CSP
+// headers per response (M-17) — a global CSP here would be the
+// wrong layer for them. helmet still sets X-Content-Type-Options,
+// X-Frame-Options and Referrer-Policy, and Permissions-Policy is set
+// explicitly below (helmet has no default for it). Backend/vercel.json
+// mirrors the same four headers with the SAME values as a second
+// layer — helmet is the authoritative layer; the values are
+// identical, so there is no conflict.
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use((req, res, next) => {
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");

@@ -21,12 +21,16 @@ const ALLOWED_TRANSITIONS = {
   closed: [],
 };
 
-const createAlert = ({ contactsCount = 0, lat, lng, ownerId = null } = {}) => {
+const createAlert = ({ contactsCount = 0, lat, lng, ownerId = null, clientAlertId = null } = {}) => {
   const now = new Date().toISOString();
   const alert = {
     id: crypto.randomUUID(),
     // Run-2 3.1: the owner's Supabase user id (req.user.id at create).
     ownerId: typeof ownerId === "string" ? ownerId : null,
+    // M-11: the client's idempotency key for this SOS attempt-set
+    // (a UUID string, or null). Stored so a retry re-POST finds this
+    // alert instead of creating a second one.
+    clientAlertId: typeof clientAlertId === "string" ? clientAlertId : null,
     state: "created",
     sent: 0,
     failed: 0,

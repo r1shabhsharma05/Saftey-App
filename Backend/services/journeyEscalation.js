@@ -3,11 +3,10 @@
 //
 // Two timer jobs, both QStash delayed callbacks to POST
 // /journey-escalate (amendment A2 — no in-process timers on
-// serverless), both scheduled with the contacts in their body (D16's
-// design: the server stores no contact list at create, the job
-// carries it; the in-memory journey record is the primary source
-// and the body is the cross-instance fallback — the L5-twin lesson
-// from /escalate):
+// serverless). The job body carries ids + token only (L-07/M-08);
+// the callback re-reads the contacts from the journey record — the
+// in-memory journey record is the primary source, the Postgres
+// mirror the cross-instance one (the L5-twin lesson from /escalate):
 //   overdue-escalate  — scheduled at create, fires at ETA + 5 min.
 //   checkin-escalate  — scheduled when a check-in is first asked,
 //                       fires at askedAt + 5 min.
@@ -81,8 +80,10 @@ const escalationMessage = (journey, reason, viewUrl) => {
 
 // Schedules one timer job. Returns { kind, delaySeconds, queued,
 // reason? } — callers must surface queued:false, never treat it as
-// scheduled (the qstash.js rule). Contacts ride paired by index,
-// D10's pairing rule (phones[i] ↔ pushTokens[i]).
+// scheduled (the qstash.js rule). The job body carries ONLY the
+// journey id, kind, token and askedAt (L-07/M-08): the callback
+// re-reads the contacts from the journey record, so phones and push
+// tokens never sit in a third-party job queue.
 const scheduleJourneyEscalation = async ({ journey, kind, delaySeconds, askedAt = null } = {}) => {
   if (!JOURNEY_ESCALATION_KINDS.includes(kind)) {
     return { kind, delaySeconds, queued: false, reason: "invalid-kind" };
@@ -91,7 +92,6 @@ const scheduleJourneyEscalation = async ({ journey, kind, delaySeconds, askedAt 
   if (!token) return { kind, delaySeconds, queued: false, reason: "no-signing-secret" };
   const base = publicBaseUrl();
   if (!base) return { kind, delaySeconds, queued: false, reason: "no-public-url" };
-  const contacts = Array.isArray(journey?.contacts) ? journey.contacts.slice(0, 10) : [];
   const res = await publishDelayed({
     url: `${base}/journey-escalate`,
     body: {
@@ -99,8 +99,6 @@ const scheduleJourneyEscalation = async ({ journey, kind, delaySeconds, askedAt 
       kind,
       token,
       ...(askedAt ? { askedAt } : {}),
-      contacts: contacts.map((c) => (typeof c?.phone === "string" ? c.phone.slice(0, 20) : "")),
-      pushTokens: contacts.map((c) => (typeof c?.pushToken === "string" ? c.pushToken.slice(0, 1024) : "")),
     },
     delaySeconds,
     deduplicationId: `journey-escalation:${journey.id}:${kind}:${askedAt || "eta"}`,

@@ -12,17 +12,25 @@ const axios = require("axios");
 // (Vercel → Project → Settings → Environment Variables).
 // NOTE: a bot token was previously hardcoded in this public repo's history —
 // rotate it via BotFather; the code no longer embeds any credential.
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
-
-// 👇 Recipient chat IDs — comma-separated, from the environment.
-const CHAT_IDS = (process.env.TELEGRAM_CHAT_IDS || "")
-  .split(",")
-  .map((s) => s.trim())
-  .filter(Boolean);
+// L-10: config is read PER CALL (telegramConfig()), not once at
+// module load — a rotated token is picked up without a redeploy.
+// Residual (PARTIAL, honest): the Bot API mandates the token in the
+// request URL (api.telegram.org/bot<TOKEN>/… — no header auth
+// exists), so the token travels in the URL by design. Nothing here
+// ever logs a Telegram request URL; axios error messages carry only
+// the status, never the URL.
+const telegramConfig = () => ({
+  botToken: process.env.TELEGRAM_BOT_TOKEN || "",
+  chatIds: (process.env.TELEGRAM_CHAT_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+});
 
 // 🔥 COMMON SEND FUNCTION
 const sendTelegramMessage = async (message) => {
   const result = { sent: 0, failed: 0 };
+  const { botToken: BOT_TOKEN, chatIds: CHAT_IDS } = telegramConfig();
   if (!BOT_TOKEN || CHAT_IDS.length === 0) {
     console.log("⚠️ Telegram disabled — set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_IDS.");
     result.failed = 1;
@@ -63,9 +71,12 @@ const sendTelegramMessage = async (message) => {
 };
 
 // Config-status for /health — booleans only, never secret values.
-const telegramStatus = () => ({
-  configured: Boolean(BOT_TOKEN && CHAT_IDS.length > 0),
-  recipients: CHAT_IDS.length,
-});
+const telegramStatus = () => {
+  const { botToken, chatIds } = telegramConfig();
+  return {
+    configured: Boolean(botToken && chatIds.length > 0),
+    recipients: chatIds.length,
+  };
+};
 
 module.exports = { sendTelegramMessage, telegramStatus };
