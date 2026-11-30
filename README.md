@@ -420,7 +420,7 @@ The backend is hardened accordingly:
 - **Rate limiting** per IP on all routes — SOS 30/15 min per IP plus a 50/day
   per-user cap, tracking 60/min, test 10/hour, safe-places + route 30/min
   each; 429s are JSON with `Retry-After`
-- **Helmet** security headers on every response; **32 KB** body cap
+- **Helmet** security headers on every response; **32 KB** body cap; strict **CSP** (`default-src 'none'`) on JSON API responses only — the two contacts-side view pages keep their own per-response CSP
 - **Strict input validation** — coordinates are type- and range-checked; all strings
   sanitised (control characters stripped); route pairs over 25 km are rejected before
   any upstream call; no user-controlled hosts anywhere (no SSRF surface)

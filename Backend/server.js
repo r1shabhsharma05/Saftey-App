@@ -23,18 +23,38 @@ const riskRoutes = require("./routes/risk");
 
 const app = express();
 
-// 🔒 Security headers. CSP off — DELIBERATE (10.1, recorded here,
-// not silently enabled): this is a JSON API, and the only HTML it
-// serves is the two contacts-side pages (GET /alert/:id/view and
-// GET /journey/:id/view), which set their own restrictive CSP
-// headers per response (M-17) — a global CSP here would be the
-// wrong layer for them. helmet still sets X-Content-Type-Options,
-// X-Frame-Options and Referrer-Policy, and Permissions-Policy is set
-// explicitly below (helmet has no default for it). Backend/vercel.json
-// mirrors the same four headers with the SAME values as a second
-// layer — helmet is the authoritative layer; the values are
-// identical, so there is no conflict.
+// 🔒 Security headers. CSP is API-ONLY — never global (10.1, recorded
+// here, not silently enabled): this is a JSON API, and the only HTML
+// it serves is the two contacts-side pages (GET /alert/:id/view and
+// GET /journey/:id/view), which set their own restrictive CSP headers
+// per response (M-17). A global CSP would send TWO CSP headers on
+// those pages and the browser would enforce the intersection —
+// silently breaking the alert confirm form, whose CSP needs
+// form-action 'self' (D10). So helmet's CSP applies to every route
+// EXCEPT the two view pages, which keep their own single header.
+// helmet still sets X-Content-Type-Options, X-Frame-Options and
+// Referrer-Policy, and Permissions-Policy is set explicitly below
+// (helmet has no default for it). Backend/vercel.json mirrors the
+// same four headers with the SAME values as a second layer — helmet
+// is the authoritative layer; the values are identical, so there is
+// no conflict. CSP is NOT mirrored in vercel.json: its source
+// patterns cannot exclude the view pages.
 app.use(helmet({ contentSecurityPolicy: false }));
+// Strict CSP for JSON API responses only: nothing may load or frame
+// from here (default-src 'none'), and no page may embed these
+// responses (frame-ancestors 'none'). The view pages are skipped —
+// they set their own CSP per response (M-17); see the comment above.
+const apiCsp = helmet.contentSecurityPolicy({
+  directives: {
+    defaultSrc: ["'none'"],
+    frameAncestors: ["'none'"],
+    baseUri: ["'none'"],
+  },
+});
+app.use((req, res, next) => {
+  if (/^\/(alert|journey)\/[^/]+\/view$/.test(req.path)) return next();
+  return apiCsp(req, res, next);
+});
 app.use((req, res, next) => {
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   next();

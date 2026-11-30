@@ -418,3 +418,14 @@ test("purge-retention: non-admin 403; admin 200 with the retention counts", asyn
     else delete process.env.ADMIN_USER_IDS;
   }
 });
+
+// --- Backend CSP: API-only (view pages keep their own per-response CSP) ---
+
+test("backend CSP: JSON routes carry a strict CSP", async () => {
+  const res = await fetch(`${base}/health`);
+  assert.equal(res.status, 200);
+  const csp = res.headers.get("content-security-policy");
+  assert.match(csp, /default-src 'none'/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.match(csp, /base-uri 'none'/);
+});
