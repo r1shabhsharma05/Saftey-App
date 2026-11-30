@@ -7,9 +7,11 @@
 // https://challenges.cloudflare.com/turnstile/v0/api.js and renders
 // the challenge. A solved challenge posts its token back via
 // window.ReactNativeWebView.postMessage; the parent passes the token
-// to requestSignupCode / requestLoginCode (utils/phoneAuth.ts),
+// to requestSignupCode / requestForgotPassword (utils/phoneAuth.ts),
 // which forward it as `turnstileToken`. The server verifies it
-// against TURNSTILE_SECRET_KEY before issuing any SMS code.
+// against TURNSTILE_SECRET_KEY before issuing any SMS code. (The
+// old comment named requestLoginCode here — the login-OTP client
+// functions were deleted in L1; login uses the password flow now.)
 //
 // Config: EXPO_PUBLIC_TURNSTILE_SITE_KEY (public site key — safe to
 // ship in the bundle; see mobile-app/.env.example). With no site key
@@ -23,11 +25,19 @@
 // Dependency: react-native-webview (declared in package.json; run
 // `npx expo install react-native-webview` on an unrestricted machine
 // if node_modules was installed before it was added).
-import React, { useMemo, useRef, useState } from 'react';
+import React, { forwardRef, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 
 export const TURNSTILE_SITE_KEY = process.env.EXPO_PUBLIC_TURNSTILE_SITE_KEY ?? '';
+
+/** Imperative handle (M-03): Turnstile tokens are single-use, so a
+ * token spent on one verified call must never be reused for the
+ * next. Call sites call reset() after each verified use to get a
+ * fresh challenge + token. */
+export interface TurnstileWidgetHandle {
+  reset: () => void;
+}
 
 interface TurnstileWidgetProps {
   /** Called with a fresh token when the challenge solves, and with
@@ -66,10 +76,39 @@ function renderWidget(){
 renderWidget();
 </script></body></html>`;
 
-export default function TurnstileWidget({ onToken }: TurnstileWidgetProps) {
+// react-native-webview's generic declaration types WebView as a plain
+// FunctionComponent with no ref support, so any ref prop makes tsc
+// reject the whole element (TS2769) — the ref itself is real at runtime
+// (reset() calls injectJavaScript on it), so widen the component type
+// locally instead of suppressing the error.
+const WebViewWithRef = WebView as unknown as React.ComponentType<
+  React.ComponentProps<typeof WebView> & { ref?: React.Ref<unknown> }
+>;
+
+const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(function TurnstileWidget(
+  { onToken },
+  ref
+) {
   const [failed, setFailed] = useState(false);
   const lastToken = useRef<string | null>(null);
+  const webViewRef = useRef<WebView | null>(null);
+  const onTokenRef = useRef(onToken);
+  onTokenRef.current = onToken;
   const html = useMemo(() => buildHtml(TURNSTILE_SITE_KEY), []);
+
+  // M-03: reset the challenge so the next verified use gets a fresh
+  // single-use token. turnstile.reset() with no widget id resets
+  // every widget on the page — this page has exactly one — and the
+  // render callback fires again with the new token.
+  useImperativeHandle(ref, () => ({
+    reset: () => {
+      lastToken.current = null;
+      onTokenRef.current(null);
+      webViewRef.current?.injectJavaScript(
+        'if (window.turnstile) { try { window.turnstile.reset(); } catch (e) {} } true;'
+      );
+    },
+  }));
 
   if (!TURNSTILE_SITE_KEY) {
     // Unconfigured: no key, no challenge — the request-code calls
@@ -99,7 +138,8 @@ export default function TurnstileWidget({ onToken }: TurnstileWidgetProps) {
 
   return (
     <View style={styles.widget}>
-      <WebView
+      <WebViewWithRef
+        ref={webViewRef}
         source={{ html }}
         style={styles.webview}
         originWhitelist={['*']}
@@ -114,7 +154,9 @@ export default function TurnstileWidget({ onToken }: TurnstileWidgetProps) {
       {failed ? <Text style={styles.errorText}>Bot check failed to load — try again.</Text> : null}
     </View>
   );
-}
+});
+
+export default TurnstileWidget;
 
 const styles = StyleSheet.create({
   widget: { height: 72, marginTop: 14, overflow: 'hidden' },

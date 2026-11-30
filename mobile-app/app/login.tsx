@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -15,15 +15,16 @@ import Animated, { FadeInUp, FadeIn } from 'react-native-reanimated';
 import { LinearGradient } from 'expo-linear-gradient';
 import { supabase } from '../utils/supabase';
 import { showAppDialog } from '../utils/dialog';
-import { ensureProfile, friendlyAuthError, resendConfirmation } from '../utils/auth';
+import { ensureProfile, friendlyAuthError } from '../utils/auth';
 import { getBackendUrl } from '../utils/backendUrl';
-import { setDobBackfillInProgress, refreshSessionWithDob } from '../utils/dobGate';
-import { checkLoginPrecheck, requestForgotPassword, submitProfileDob } from '../utils/phoneAuth';
+import { setDobBackfillInProgress, refreshSessionWithDob, persistDobBackfill, readDobBackfillIntent, clearDobBackfillIntent } from '../utils/dobGate';
+import { checkLoginPrecheck, recordLoginFailed, requestLegacyLogin, requestForgotPassword, submitProfileDob } from '../utils/phoneAuth';
 import { validateDateOfBirth } from '../utils/dob';
-import { DEFAULT_COUNTRY, nationalDigitsValid, toE164, type CountryOption } from '../utils/phone';
+import { DEFAULT_COUNTRY, nationalDigitsValid, phoneValidationError, toE164, type CountryOption } from '../utils/phone';
 import { PRIVACY_URL, TERMS_URL } from '../constants/legal';
 import { phoneToAuthEmail } from '../utils/phoneAuthEmail';
 import GlobeWireframe from '../components/GlobeWireframe';
+import TurnstileWidget, { type TurnstileWidgetHandle } from '../components/TurnstileWidget';
 import AuthInput from '../components/auth/Input';
 import AuthButton from '../components/auth/Button';
 import CountryPicker from '../components/auth/CountryPicker';
@@ -43,10 +44,10 @@ const BACKEND_URL = getBackendUrl();
  * code step. Supabase auth is email-based, so the phone maps to a
  * synthetic address (utils/phoneAuthEmail) that register computes
  * the same way, and signInWithPassword runs straight against it.
- * Existing accounts created under their real email were migrated
- * to the derived address (real email kept in user_metadata as
- * contact_email); the old phone→email resolve endpoint is gone and
- * is not needed any more.
+ * Accounts created before that flow, under their real email, log in
+ * via POST /auth/login/legacy (H2): the derived sign-in fails, then
+ * the server verifies the password against the legacy email and
+ * migrates the account to the derived address.
  */
 export default function LoginScreen() {
   const router = useRouter();
@@ -56,6 +57,16 @@ export default function LoginScreen() {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
+  // H1/H3/M2: Turnstile token for the forgot-password call and for
+  // recording a failed login (POST /auth/login/failed). The
+  // precheck is read-only since the M2 fix and takes no token.
+  // Null while the widget is unconfigured or unsolved — the server
+  // decides (fail-open while TURNSTILE_SECRET_KEY is unset, hard
+  // 400 once it is set). M-03: the widget ref resets the challenge
+  // after each verified use, so a spent single-use token is never
+  // reused.
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const turnstileRef = useRef<TurnstileWidgetHandle | null>(null);
 
   // H15 age gate for Google sign-in (mirror of register.tsx):
   // pre-gate Google accounts never passed signup/complete's DOB
@@ -64,6 +75,18 @@ export default function LoginScreen() {
   // Google again.
   const [dateOfBirth, setDateOfBirth] = useState('');
   const [googleDobNeeded, setGoogleDobNeeded] = useState(false);
+
+  // L7: a DOB backfill intent survived the web OAuth redirect (the
+  // user typed a DOB, tapped Google, and came back DOB-less). Show
+  // the prompt with the typed DOB prefilled instead of leaving the
+  // user on a bare login screen.
+  useEffect(() => {
+    const intent = readDobBackfillIntent();
+    if (intent) {
+      setDateOfBirth(intent.dob);
+      setGoogleDobNeeded(true);
+    }
+  }, []);
 
   // Direct sign-in: mobile number + password, no code step. The
   // phone maps to the synthetic Supabase email register used, so
@@ -79,9 +102,8 @@ export default function LoginScreen() {
     if (!nationalDigitsValid(country.dial, cleanPhone)) {
       showAppDialog(
         'Invalid Phone',
-        country.dial === '+91'
-          ? 'Please enter a valid 10-digit Indian mobile number.'
-          : 'Please enter a valid mobile number for the selected country.'
+        phoneValidationError(country.dial, cleanPhone) ||
+          'Please enter a valid mobile number for the selected country.'
       );
       return;
     }
@@ -90,10 +112,13 @@ export default function LoginScreen() {
     setLoading(true);
     try {
       // (2.4) Per-email login-attempt precheck BEFORE sign-in: the
-      // backend 429s when this email has had too many attempts. On
-      // 429 do NOT attempt sign-in. On network error to the precheck
-      // (reached:false) proceed — fail-open for availability, since
-      // Supabase still enforces its own server-side limits.
+      // backend 429s when this email's failed-attempt budget is
+      // spent. On 429 do NOT attempt sign-in. On network error to
+      // the precheck (reached:false) proceed — fail-open for
+      // availability, since Supabase still enforces its own
+      // server-side limits. M2: the precheck is read-only now — it
+      // spends nothing, so a legit login no longer burns its own
+      // budget and no unauthenticated caller can burn a victim's.
       const precheck = await checkLoginPrecheck(BACKEND_URL, authEmail);
       if (!precheck.allowed) {
         showAppDialog(
@@ -110,24 +135,57 @@ export default function LoginScreen() {
       // cannot sign the fresh session out while the POST below is
       // in flight. Cleared in the finally below on every exit.
       if (validateDateOfBirth(dateOfBirth).ok) setDobBackfillInProgress(true);
-      const { data, error } = await supabase.auth.signInWithPassword({
+      let { data, error } = await supabase.auth.signInWithPassword({
         email: authEmail,
         password,
       });
       if (error) {
         if (/email not confirmed/i.test(error.message)) {
+          // L2: phone accounts have no mailbox at the derived
+          // address, so there is no confirmation link to resend —
+          // the old "Resend Link" button was a dead end.
+          // Confirmation is off (mailer_autoconfirm), so this should
+          // not happen; if it does, support must fix the account.
           showAppDialog(
-            'Verify Your Email',
-            'Your account is created but not verified yet. Check your inbox for the confirmation link.',
-            [
-              { text: 'Resend Link', onPress: () => resendConfirmation(authEmail) },
-              { text: 'OK', style: 'cancel' },
-            ]
+            'Account Not Verified',
+            'This account needs email verification, but phone accounts have no email inbox to send it to. Please contact support.'
           );
           return;
         }
-        showAppDialog('Login Failed', friendlyAuthError(error));
-        return;
+        if (/invalid login credentials/i.test(error.message)) {
+          // M2: this sign-in failed — record the strike so the
+          // budget counts failed attempts only, then reset the
+          // widget (M-03): the token just spent is single-use.
+          await recordLoginFailed(BACKEND_URL, authEmail, turnstileToken ?? undefined);
+          turnstileRef.current?.reset();
+          // H2: maybe a legacy real-email account (created before
+          // the derived-email flow). The server verifies the
+          // password against the legacy email and migrates the
+          // account; every failure reads exactly like a wrong
+          // password, so nothing about legacy existence leaks.
+          const legacy = await requestLegacyLogin(
+            BACKEND_URL,
+            toE164(country.dial, cleanPhone),
+            password
+          );
+          if (legacy.reached && legacy.success && legacy.accessToken && legacy.refreshToken) {
+            const settled = await supabase.auth.setSession({
+              access_token: legacy.accessToken,
+              refresh_token: legacy.refreshToken,
+            });
+            if (!settled.error && settled.data.session && settled.data.user) {
+              // setSession's data is { user: User | null, session:
+              // Session | null } — rebuild the sign-in shape so the
+              // continuation below keeps its narrowed type.
+              data = { user: settled.data.user, session: settled.data.session };
+              error = null;
+            }
+          }
+        }
+        if (error) {
+          showAppDialog('Login Failed', friendlyAuthError(error));
+          return;
+        }
       }
       if (data.session && data.user) {
         let user = data.user;
@@ -162,6 +220,9 @@ export default function LoginScreen() {
             );
             return;
           }
+          // DOB saved server-side — the persisted backfill intent is
+          // spent, so clear it (it must not re-prompt on next launch).
+          clearDobBackfillIntent();
           // DOB saved server-side — pull it into the local JWT
           // before the layout's DOB backstop re-checks (see
           // refreshSessionWithDob). A failed refresh fails closed:
@@ -204,7 +265,14 @@ export default function LoginScreen() {
       // POST below is in flight. Covers both landing routes (the
       // WebBrowser session and the auth-callback deep link).
       // Cleared in the finally below on every exit.
-      if (validateDateOfBirth(dateOfBirth).ok) setDobBackfillInProgress(true);
+      // L7: persist the typed DOB too — on web the OAuth redirect
+      // reloads the page, wiping the field; the layout + this
+      // screen read the persisted intent back after the redirect.
+      const dobCheck = validateDateOfBirth(dateOfBirth);
+      if (dobCheck.ok) {
+        setDobBackfillInProgress(true);
+        persistDobBackfill(dobCheck.iso);
+      }
       const { error } = await signInWithGoogle();
       if (error) {
         showAppDialog('Google Sign-In Unavailable', error);
@@ -255,6 +323,9 @@ export default function LoginScreen() {
         );
         return;
       }
+      // DOB saved server-side — the persisted backfill intent is
+      // spent, so clear it (it must not re-prompt on next launch).
+      clearDobBackfillIntent();
       // DOB saved server-side — pull it into the local JWT before
       // the layout's DOB backstop re-checks (see
       // refreshSessionWithDob). A failed refresh fails closed: sign
@@ -296,13 +367,26 @@ export default function LoginScreen() {
             }
             const res = await requestForgotPassword(
               BACKEND_URL,
-              toE164(country.dial, phone.trim())
+              toE164(country.dial, phone.trim()),
+              turnstileToken ?? undefined
             );
+            // M-03: the token just spent is single-use — reset the
+            // widget so the next call gets a fresh one.
+            turnstileRef.current?.reset();
+            // H1: "Email Sent" only when the server actually accepted
+            // it — the old dialog said so whenever the backend was
+            // merely reached, including on a 400.
             showAppDialog(
-              res.reached ? 'Email Sent' : 'No Connection',
-              res.reached
+              res.reached && res.success
+                ? 'Email Sent'
+                : res.reached
+                  ? 'Reset Failed'
+                  : 'No Connection',
+              res.reached && res.success
                 ? 'If an account exists for this number, a reset link was sent.'
-                : 'Could not reach the SafeLife servers. Check your internet and try again.'
+                : res.reached
+                  ? 'The reset link could not be sent. Please try again.'
+                  : 'Could not reach the SafeLife servers. Check your internet and try again.'
             );
           },
         },
@@ -390,6 +474,8 @@ export default function LoginScreen() {
               <Text style={styles.forgot}>Forgot Password?</Text>
             </Pressable>
 
+            <TurnstileWidget ref={turnstileRef} onToken={setTurnstileToken} />
+
             <AuthButton
               title="Sign In"
               onPress={handleLogin}
@@ -458,6 +544,11 @@ const styles = StyleSheet.create({
     borderColor: '#27272a',
     borderRadius: 16,
     padding: 24,
+    // E6: desktop auth screens were full-width cards — cap the card
+    // and centre it instead.
+    maxWidth: 480,
+    width: '100%',
+    alignSelf: 'center',
   },
   toggleRow: {
     flexDirection: 'row',
@@ -483,7 +574,11 @@ const styles = StyleSheet.create({
     fontSize: 12,
     marginTop: 6,
   },
-  phoneRow: { flexDirection: 'row', gap: 10, alignItems: 'flex-start' },
+  // E3: the country picker dropdown is clipped behind the password
+  // field — the picker is inside phoneRow, and the password field is
+  // a LATER sibling, so it paints above the dropdown. The row itself
+  // must stack above the fields below it.
+  phoneRow: { flexDirection: 'row', gap: 10, alignItems: 'flex-start', zIndex: 10, elevation: 10 },
   phoneInput: { flex: 1 },
   forgot: {
     color: '#fff',

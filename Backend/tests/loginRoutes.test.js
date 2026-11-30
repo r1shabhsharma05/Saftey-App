@@ -74,6 +74,10 @@ after(async () => {
 });
 beforeEach(() => {
   setDbEnv("https://example.supabase.co", "service-role-key");
+  // verifyUserToken verifies with the ANON key only (L-22 — the
+  // service key is never spent on a user-JWT check), so the tests
+  // must provide one or every JWT call 401s as "not_configured".
+  process.env.SUPABASE_ANON_KEY = "anon-key";
   dbCalls = [];
   profileRows = [];
   authCalls = [];
@@ -179,7 +183,10 @@ test("POST /auth/login/verify-code: verified code + account → 200 with ONLY th
   const res = await post("/auth/login/verify-code", { phone, code });
   assert.equal(res.status, 200);
   assert.deepEqual(Object.keys(res.body).sort(), ["email", "success"]);
-  assert.equal(res.body.email, "ramesh@example.com");
+  // M3: the profiles row holds the CONTACT email, which is not the
+  // auth identity — the endpoint returns the derived auth email
+  // computed server-side from the verified phone.
+  assert.equal(res.body.email, "919876543214@phone.safelife.app");
   assert.equal(JSON.stringify(res.body).includes(phone), false);
 });
 
@@ -214,8 +221,8 @@ test("POST /auth/forgot-password: hit and miss answer identically (2.3)", async 
   assert.equal(hit.status, 200);
   assert.deepEqual(hit.body, miss.body);
   assert.equal(hit.body.success, true);
-  // The hit triggered exactly one server-side reset email.
-  assert.equal(authCalls.filter((c) => c.url.includes("/auth/v1/recover")).length, 1);
+  // The hit triggered exactly one server-side recovery-link mint.
+  assert.equal(authCalls.filter((c) => c.url.includes("/auth/v1/admin/generate_link")).length, 1);
   assert.equal((await post("/auth/forgot-password", { phone: "junk" })).status, 400);
 });
 
@@ -228,6 +235,12 @@ test("POST /auth/signup/complete: proof required, single-use, creates the accoun
     authCalls.push(call);
     if (call.url.includes("/auth/v1/admin/users") && call.method === "POST") {
       assert.equal(call.body.email_confirm, true);
+      // C1: the account is created under the DERIVED email, never
+      // the caller-supplied contact email — the proof binds the
+      // phone, and the phone alone decides the auth identity. The
+      // real email rides as user_metadata.contact_email.
+      assert.equal(call.body.email, "919876543219@phone.safelife.app");
+      assert.equal(call.body.user_metadata.contact_email, "new@example.com");
       assert.equal(call.body.user_metadata.phone, phone);
       assert.equal(call.body.user_metadata.date_of_birth, "2000-01-15");
       return { status: 201, data: { id: "new-user", email: "new@example.com" } };
@@ -595,4 +608,125 @@ test("DELETE /auth/account (F-12.3R): auth unconfigured → 503 before any wipe 
     delete process.env.SUPABASE_ANON_KEY;
     setDbEnv("https://example.supabase.co", "service-role-key");
   }
+});
+
+// --- H3 + L6 (30 Nov): signup/complete password floor 8, Unicode names ---
+
+test("H3: signup/complete password < 8 chars → 400 (server floor now 8, was 6)", async () => {
+  const phone = "+919876543400";
+  const { code } = await signupCode.issueSignupCode(phone);
+  const { proof } = await signupCode.verifySignupCode(phone, code);
+  for (const pw of ["123456", "1234567", ""]) {
+    const res = await post("/auth/signup/complete", {
+      proof,
+      email: "short@example.com",
+      password: pw,
+      name: "Short Pass",
+      phone,
+      dateOfBirth: "2000-01-15",
+    });
+    assert.equal(res.status, 400, `password ${JSON.stringify(pw)} must 400`);
+    // Generic on purpose — the error never names which field failed.
+    assert.equal(res.body.error, "Invalid signup details");
+  }
+  // The proof was NOT consumed by the rejected attempts: a valid
+  // password with the same proof still creates the account.
+  _setAuthTransport(async (call) => {
+    if (call.url.includes("/auth/v1/admin/users") && call.method === "POST") {
+      return { status: 201, data: { id: "new-user", email: "919876543400@phone.safelife.app" } };
+    }
+    return { status: 200, data: {} };
+  });
+  const ok = await post("/auth/signup/complete", {
+    proof,
+    email: "short@example.com",
+    password: "12345678",
+    name: "Short Pass",
+    phone,
+    dateOfBirth: "2000-01-15",
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.success, true);
+});
+
+test("L6: signup/complete accepts hyphenated, apostrophised and non-Latin names; rejects junk", async () => {
+  _setAuthTransport(async (call) => {
+    if (call.url.includes("/auth/v1/admin/users") && call.method === "POST") {
+      return { status: 201, data: { id: "new-user", email: call.body.email } };
+    }
+    return { status: 200, data: {} };
+  });
+  for (const [phone, name] of [
+    ["+919876543401", "Anne-Marie O'Brien"],
+    ["+919876543402", "रमेश शर्मा"],
+    ["+919876543403", "José-Luis García"],
+  ]) {
+    const { code } = await signupCode.issueSignupCode(phone);
+    const { proof } = await signupCode.verifySignupCode(phone, code);
+    const res = await post("/auth/signup/complete", {
+      proof,
+      email: "name@example.com",
+      password: "secret123",
+      name,
+      phone,
+      dateOfBirth: "2000-01-15",
+    });
+    assert.equal(res.status, 200, `name ${name} must be accepted`);
+  }
+  const phone = "+919876543404";
+  const { code } = await signupCode.issueSignupCode(phone);
+  const { proof } = await signupCode.verifySignupCode(phone, code);
+  const junk = await post("/auth/signup/complete", {
+    proof,
+    email: "junk@example.com",
+    password: "secret123",
+    name: "R@mesh #1",
+    phone,
+    dateOfBirth: "2000-01-15",
+  });
+  assert.equal(junk.status, 400);
+});
+
+// --- M-16 (30 Nov): signup/complete duplicate-phone pre-check ---
+
+test("M-16: signup/complete with an existing profile for the phone → 400 generic, Admin create never runs", async () => {
+  const phone = "+919876543410";
+  const { code } = await signupCode.issueSignupCode(phone);
+  const { proof } = await signupCode.verifySignupCode(phone, code);
+  // A profiles row already carries this phone (legacy / partial
+  // signup) — the fake transport answers the suffix lookup with it.
+  profileRows = [{ ...ROW, phone }];
+  let adminCreateCalled = false;
+  _setAuthTransport(async (call) => {
+    authCalls.push(call);
+    if (call.url.includes("/auth/v1/admin/users") && call.method === "POST") {
+      adminCreateCalled = true;
+    }
+    return { status: 201, data: { id: "new-user", email: "919876543410@phone.safelife.app" } };
+  });
+  const res = await post("/auth/signup/complete", {
+    proof,
+    email: "dup@example.com",
+    password: "secret123",
+    name: "Dup User",
+    phone,
+    dateOfBirth: "2000-01-15",
+  });
+  assert.equal(res.status, 400);
+  // Generic create-failure wording — a duplicate reads exactly like
+  // any other create failure (2.3), never "already registered".
+  assert.equal(res.body.error, "Could not create account — please try again");
+  assert.equal(adminCreateCalled, false);
+  // The proof was consumed by the attempt: replaying it fails on
+  // the proof, not on the duplicate check.
+  const replay = await post("/auth/signup/complete", {
+    proof,
+    email: "dup@example.com",
+    password: "secret123",
+    name: "Dup User",
+    phone,
+    dateOfBirth: "2000-01-15",
+  });
+  assert.equal(replay.status, 400);
+  assert.equal(replay.body.error, "Invalid or expired proof — please verify your phone again");
 });

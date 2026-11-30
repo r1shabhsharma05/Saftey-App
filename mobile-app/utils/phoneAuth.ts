@@ -1,17 +1,24 @@
-// Phone auth client — SafeLife phone-OTP signup + phone-OTP login.
+// Phone auth client — SafeLife phone-OTP signup + password login.
 //
-// Thin API client for POST /auth/signup/*, /auth/login/*,
-// /auth/forgot-password and DELETE /auth/account, mirroring the
-// guardian client (utils/guardian.ts): 30 s timeout and a `reached`
-// flag so the caller can tell "the server answered but refused"
-// apart from "the request never left the phone". Authenticated calls
-// send `Authorization: Bearer <Supabase access token>` (see
+// Thin API client for POST /auth/signup/*, /auth/login/precheck,
+// /auth/login/failed, /auth/login/legacy, /auth/forgot-password and
+// DELETE /auth/account, mirroring the guardian client
+// (utils/guardian.ts): 30 s timeout and a `reached` flag so the
+// caller can tell "the server answered but refused" apart from
+// "the request never left the phone". Authenticated calls send
+// `Authorization: Bearer <Supabase access token>` (see
 // utils/apiAuth.ts); the old shared EXPO_PUBLIC_API_SECRET /
 // x-api-key header is gone — it shipped inside the APK. The code
 // request/verify calls run before sign-in, so they send no
 // Authorization header. The verification code is never stored on
 // the device and never logged — it is typed by the user and sent
 // once, then forgotten.
+//
+// Login-OTP is gone from this file (L1): requestLoginCode /
+// verifyLoginCode had no callers — phone login is direct
+// mobile+password — so they were deleted. The backend routes stay
+// (see Backend/routes/auth.js). Legacy pre-derived-email accounts
+// log in via requestLegacyLogin below, not OTP.
 //
 // Retry rule: request-code retries ONCE on timeout only — the server
 // may simply have been slow. Verify NEVER retries: a first attempt
@@ -69,12 +76,26 @@ export interface LoginPrecheckResult {
   reached: boolean;
 }
 
+export interface LegacyLoginResult {
+  reached: boolean;
+  success: boolean;
+  accessToken?: string;
+  refreshToken?: string;
+  user?: { id?: string; email?: string };
+  error?: string;
+  failure?: PostFailure;
+}
+
 /** Login-attempt precheck (2.4): POST /auth/login/precheck {email}
  * answers 200 {allowed:true} or 429 {allowed:false,
  * retryAfterSeconds}. Call BEFORE supabase signInWithPassword; on
  * 429 do NOT attempt sign-in. On network error (reached:false) the
  * caller proceeds with sign-in — fail-open for availability, since
- * Supabase still enforces its own server-side limits. */
+ * Supabase still enforces its own server-side limits. M2: the
+ * precheck is READ-ONLY — it reads the failed-attempt budget without
+ * counting, so no unauthenticated call can burn a victim's budget
+ * and a legitimate login spends nothing. It takes no Turnstile
+ * token: a read costs nothing, so there is nothing to gate. */
 export const checkLoginPrecheck = async (
   backendUrl: string,
   email: string
@@ -105,6 +126,70 @@ export const checkLoginPrecheck = async (
   } finally {
     clearTimeout(timeout);
   }
+};
+
+/** M2: record ONE failed login, AFTER a signInWithPassword actually
+ * failed. POST /auth/login/failed is Turnstile-gated server-side —
+ * a solved challenge is the price of spending the budget — so the
+ * token goes here, not to the read-only precheck. Best-effort: a
+ * failed record never blocks the login flow itself (the sign-in
+ * already failed); the caller resets the widget afterwards so the
+ * next attempt gets a fresh token. */
+export const recordLoginFailed = async (
+  backendUrl: string,
+  email: string,
+  turnstileToken?: string
+): Promise<SimpleResult> => {
+  const { reached, data, failure } = await postJson(
+    `${backendUrl}/auth/login/failed`,
+    { email, ...(turnstileToken ? { turnstileToken } : {}) },
+    false
+  );
+  if (!reached || !data || typeof data !== 'object') {
+    return { reached: false, success: false, failure };
+  }
+  const d = data as { success?: boolean; error?: unknown };
+  return {
+    reached: true,
+    success: !!d.success,
+    error: typeof d.error === 'string' ? d.error : undefined,
+  };
+};
+
+/** H2 legacy login: POST /auth/login/legacy {phone, password}.
+ * The server verifies the password against the pre-derived-email
+ * account and migrates it to the derived email, returning a session.
+ * Every failure is one generic error — the caller shows the same
+ * "Login Failed" as a wrong password, never whether a legacy
+ * account exists. */
+export const requestLegacyLogin = async (
+  backendUrl: string,
+  phone: string,
+  password: string
+): Promise<LegacyLoginResult> => {
+  const { reached, data, failure } = await postJson(
+    `${backendUrl}/auth/login/legacy`,
+    { phone, password },
+    false
+  );
+  if (!reached || !data || typeof data !== 'object') {
+    return { reached: false, success: false, failure };
+  }
+  const d = data as {
+    success?: boolean;
+    accessToken?: unknown;
+    refreshToken?: unknown;
+    user?: unknown;
+    error?: unknown;
+  };
+  return {
+    reached: true,
+    success: !!d.success,
+    accessToken: typeof d.accessToken === 'string' ? d.accessToken : undefined,
+    refreshToken: typeof d.refreshToken === 'string' ? d.refreshToken : undefined,
+    user: d.user as LegacyLoginResult['user'],
+    error: typeof d.error === 'string' ? d.error : undefined,
+  };
 };
 
 const phoneAuthHeaders = async (): Promise<Record<string, string>> => ({
@@ -207,7 +292,7 @@ export const verifySignupCode = async (
  * to bypass. */
 export const completeSignup = async (
   backendUrl: string,
-  input: { proof: string; email: string; password: string; name: string; phone: string; dateOfBirth: string }
+  input: { proof: string; email: string; password: string; name: string; phone: string; dateOfBirth: string; firstName?: string; lastName?: string }
 ): Promise<CompleteSignupResult> => {
   const { reached, data, failure } = await postJson(`${backendUrl}/auth/signup/complete`, { ...input }, false);
   if (!reached || !data || typeof data !== 'object') {
@@ -241,40 +326,6 @@ export const submitProfileDob = async (
   return {
     reached: true,
     success: d.ok === true || d.success === true,
-    error: typeof d.error === 'string' ? d.error : undefined,
-  };
-};
-
-/** Step 1 of phone-OTP login: SMS the 6-digit code to the phone.
- * turnstileToken comes from the Turnstile widget, same as signup. */
-export const requestLoginCode = async (
-  backendUrl: string,
-  phone: string,
-  turnstileToken?: string
-): Promise<CodeRequestResult> => {
-  const { reached, data, failure } = await postJson(
-    `${backendUrl}/auth/login/request-code`,
-    { phone, ...(turnstileToken ? { turnstileToken } : {}) },
-    true
-  );
-  return toCodeRequestResult(data, reached, failure);
-};
-
-/** Step 2 of phone-OTP login: server-side verdict; success carries the account email. */
-export const verifyLoginCode = async (
-  backendUrl: string,
-  phone: string,
-  code: string
-): Promise<VerifyResult> => {
-  const { reached, data, failure } = await postJson(`${backendUrl}/auth/login/verify-code`, { phone, code }, false);
-  if (!reached || !data || typeof data !== 'object') {
-    return { reached: false, success: false, failure };
-  }
-  const d = data as { success?: boolean; email?: unknown; error?: unknown };
-  return {
-    reached: true,
-    success: !!d.success,
-    email: typeof d.email === 'string' ? d.email : undefined,
     error: typeof d.error === 'string' ? d.error : undefined,
   };
 };

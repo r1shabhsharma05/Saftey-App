@@ -4,7 +4,16 @@
 // POST /auth/signup/verify-code {phone, code} → mints a short-lived
 //   single-use proof token binding the verified phone (R1c).
 // POST /auth/signup/complete {proof, email, password, name, phone}
-//   → verifies the proof and creates the account server-side.
+//   → verifies the proof and creates the account server-side. `email`
+//   is the CONTACT email only — the auth identity is the derived
+//   <digits>@phone.safelife.app computed server-side from the verified
+//   phone (C1), never a client claim.
+// POST /auth/login/precheck {email} → READ-ONLY budget check (M2:
+// no longer counts; strikes come only from /auth/login/failed).
+// POST /auth/login/failed {email, turnstileToken} → records one
+// failed login attempt (M2, Turnstile-gated).
+// POST /auth/login/legacy {phone, password} → verifies the password
+// against a pre-derived-email account and migrates it (H2).
 // POST /auth/login/request-code {phone} → SMS a 6-digit login code.
 // POST /auth/login/verify-code {phone, code} → returns {email} ONLY
 //   after a verified code (R1h — the old /auth/login/resolve oracle
@@ -30,7 +39,7 @@
 // and issues NO code — a code nobody can receive must not exist.
 // The code itself never leaves the server except inside the SMS.
 const express = require("express");
-const { codeLimiter, trackingLimiter, phoneCodeLimiter } = require("../middleware/rateLimit");
+const { codeLimiter, trackingLimiter, phoneCodeLimiter, resetLimiter } = require("../middleware/rateLimit");
 const { requireUser } = require("../middleware/requireUser");
 const { normalizePhone, smsStatus, sendSms } = require("../services/sms");
 const { issueSignupCode, verifySignupCode } = require("../services/signupCode");
@@ -38,18 +47,23 @@ const { issueLoginCode, verifyLoginCode } = require("../services/loginCode");
 const signupCodeStore = require("../services/signupCodeStore");
 const { verifySignupProof } = require("../services/signupProof");
 const { verifyTurnstile } = require("../services/turnstile");
-const { dbStatus, dbSelectBy, dbSelectOne, dbDelete } = require("../services/supabaseDb");
+const { dbStatus, dbSelectBy, dbSelectOne, dbSelectBySuffix, dbDelete, dbUpsert } = require("../services/supabaseDb");
 const {
   adminCreateUser,
   adminUpdateUser,
+  adminUpdateUserEmail,
+  signInWithPassword,
   adminDeleteUser,
+  generateRecoveryLink,
   recoverPassword,
   deleteAvatarObject,
   authConfigured,
 } = require("../services/supabaseAuth");
+const { ageYearsFromDob } = require("../services/ageFromDob"); // H15: strict ISO / real-date / UTC age >= 13 — shared with requireUser's server-side gate, so the two can never disagree.
 const { recordStrike } = require("../services/strikes");
 const { audit } = require("../services/audit");
-const { checkLoginPrecheck } = require("../services/loginPrecheck");
+const { sendPasswordResetLink } = require("../services/mailer");
+const { checkLoginPrecheck, recordFailedLogin } = require("../services/loginPrecheck");
 const alertStore = require("../services/alertStore");
 const journeyStore = require("../services/journeyStore");
 const guardianStore = require("../services/guardianStore");
@@ -62,32 +76,26 @@ const router = express.Router();
 // or merely mistyped.
 const VERIFY_FAILED = "Invalid or expired code";
 
+// C1: the auth identity is the derived email
+// `<digits>@phone.safelife.app`, computed server-side from the
+// verified phone — never a client claim. Must match
+// Backend/services/supabaseAuth.js and the client
+// (mobile-app/utils/phoneAuthEmail.ts).
+const phoneToAuthEmail = (phone) => {
+  const digits = String(phone || "").replace(/\D/g, "");
+  return digits ? `${digits}@phone.safelife.app` : "";
+};
+
 const isValidEmail = (email) =>
   typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim());
 
-// H15 age gate: signup requires a date of birth, strict ISO
-// YYYY-MM-DD, a real calendar date, and age >= 13. Age is computed
-// in UTC against today — the birthday must already have occurred
-// this year to count. Returns the age in years, or null when the
-// value is not a valid past date.
-const ageYearsFromDob = (dob, nowMs = Date.now()) => {
-  if (typeof dob !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dob)) return null;
-  const [y, m, d] = dob.split("-").map(Number);
-  const date = new Date(Date.UTC(y, m - 1, d));
-  if (
-    date.getUTCFullYear() !== y ||
-    date.getUTCMonth() !== m - 1 ||
-    date.getUTCDate() !== d
-  ) {
-    return null;
-  }
-  const now = new Date(nowMs);
-  let age = now.getUTCFullYear() - y;
-  const hadBirthday =
-    now.getUTCMonth() + 1 > m || (now.getUTCMonth() + 1 === m && now.getUTCDate() >= d);
-  if (!hadBirthday) age -= 1;
-  return age < 0 ? null : age;
-};
+// L6: one name rule, client and server alike — Unicode letters and
+// marks (non-Latin names), hyphen, apostrophe, spaces. The old
+// /^[a-zA-Z\s]+$/ rejected hyphenated, apostrophised and non-Latin
+// names. Same pattern lives in mobile-app/app/register.tsx.
+const NAME_RE = /^[\p{L}\p{M}'’\- ]+$/u;
+const isValidName = (name) =>
+  typeof name === "string" && name.trim().length > 0 && name.trim().length <= 100 && NAME_RE.test(name.trim());
 
 // Turnstile (6.3): when TURNSTILE_SECRET_KEY is set, a missing or
 // invalid token is a hard 400 before any code is issued. When unset
@@ -209,11 +217,24 @@ router.post("/auth/signup/verify-code", phoneCodeLimiter, trackingLimiter, async
 router.post("/auth/signup/complete", trackingLimiter, async (req, res) => {
   const phone = normalizePhone(req.body.phone);
   const proof = typeof req.body.proof === "string" ? req.body.proof : "";
-  const email = typeof req.body.email === "string" ? req.body.email.trim() : "";
+  // C1: `email` is the CONTACT email only — the auth identity is the
+  // derived address computed below from the verified phone. A caller
+  // who never verified the phone cannot choose the auth identity.
+  const contactEmail = typeof req.body.email === "string" ? req.body.email.trim() : "";
   const password = typeof req.body.password === "string" ? req.body.password : "";
   const name = typeof req.body.name === "string" ? req.body.name.trim() : "";
+  // L6: the client may send first/last separately — validate each
+  // with the same rule when present. The combined `name` is checked
+  // the same way; it is what lands in user_metadata + profiles.
+  const firstName = typeof req.body.firstName === "string" ? req.body.firstName.trim() : "";
+  const lastName = typeof req.body.lastName === "string" ? req.body.lastName.trim() : "";
   const dateOfBirth = typeof req.body.dateOfBirth === "string" ? req.body.dateOfBirth : "";
-  if (!phone || !proof || !isValidEmail(email) || password.length < 6 || !name || name.length > 100) {
+  // H3: server minimum is 8, matching the client — the old 6 let a
+  // direct caller use a password the app itself would refuse.
+  if (!phone || !proof || !isValidEmail(contactEmail) || password.length < 8 || !isValidName(name)) {
+    return res.status(400).json({ success: false, error: "Invalid signup details" });
+  }
+  if ((firstName && !isValidName(firstName)) || (lastName && !isValidName(lastName))) {
     return res.status(400).json({ success: false, error: "Invalid signup details" });
   }
   const age = ageYearsFromDob(dateOfBirth);
@@ -233,7 +254,27 @@ router.post("/auth/signup/complete", trackingLimiter, async (req, res) => {
   rec.proof = null;
   rec.updatedAt = new Date().toISOString();
   await signupCodeStore.save(rec);
-  const created = await adminCreateUser({ email, password, name, phone, dateOfBirth });
+  // M-16: duplicate-phone pre-check. The derived-email collision in
+  // adminCreateUser is the backstop, not the check — a profiles row
+  // can exist without a matching auth user (legacy / partial
+  // signup), so look the phone up first. Suffix match: profiles
+  // were written with the phone as typed, so the last 10 digits are
+  // the stable identity. Only a positive hit blocks; a DB miss or
+  // error fails OPEN to the Admin create, which still enforces the
+  // collision. The error is the generic create-failure wording —
+  // identical to any other create failure, no oracle.
+  const digits = phone.replace(/\D/g, "").slice(-10);
+  if (digits.length === 10) {
+    const existing = await dbSelectBySuffix("profiles", "phone", digits);
+    if (existing.ok) {
+      return res.status(400).json({ success: false, error: "Could not create account — please try again" });
+    }
+  }
+  // C1: the account is created under the derived email, never the
+  // caller-supplied one — the proof binds the phone, and the phone
+  // alone decides the auth identity.
+  const authEmail = phoneToAuthEmail(phone);
+  const created = await adminCreateUser({ email: authEmail, password, name, phone, dateOfBirth, contactEmail });
   if (!created.ok) {
     if (created.reason === "not_configured") {
       return res.status(503).json({ success: false, error: "Account creation is not configured yet" });
@@ -244,6 +285,23 @@ router.post("/auth/signup/complete", trackingLimiter, async (req, res) => {
     return res.status(400).json({ success: false, error: "Could not create account — please try again" });
   }
   audit("signup.completed", { ip: req.ip });
+  // M1: record the DOB in the server-owned profiles column (the
+  // gate requireUser reads). Best-effort: the profiles row is also
+  // created by the app's ensureProfile on first login, and a failed
+  // write here must not fail a signup that already succeeded. The
+  // row is upserted with the signup's own values so it is complete
+  // even if ensureProfile never runs.
+  if (created.user && typeof created.user.id === "string") {
+    const saved = await dbUpsert("profiles", {
+      id: created.user.id,
+      first_name: name,
+      last_name: "",
+      email: contactEmail,
+      phone,
+      date_of_birth: dateOfBirth,
+    });
+    if (!saved.ok) console.log("❌ signup complete: profiles DOB write failed:", saved.reason);
+  }
   res.json({ success: true });
 });
 
@@ -265,10 +323,26 @@ router.post("/auth/profile/dob", trackingLimiter, requireUser, async (req, res) 
   if (age < 13) {
     return res.status(400).json({ success: false, error: "You must be at least 13 years old to use SafeLife" });
   }
-  const existing =
-    req.authSession && typeof req.authSession.dateOfBirth === "string"
-      ? req.authSession.dateOfBirth
-      : null;
+  // N-06: immutability reads the SERVER-OWNED profiles column, not
+  // user_metadata. The metadata copy is user-writable via updateUser,
+  // so a user could clear/change it and re-call this endpoint to
+  // overwrite the frozen DOB. The metadata copy is consulted only
+  // when no profiles row exists yet (a Google signup before
+  // ensureProfile ever ran) — the column wins whenever it is set.
+  let existing = null;
+  const profile = await dbSelectOne("profiles", req.user.id);
+  if (profile.ok && typeof profile.row?.date_of_birth === "string" && profile.row.date_of_birth) {
+    existing = profile.row.date_of_birth;
+  } else {
+    // No server-owned value on record (no row, a NULL column, or a
+    // DB error): fall back to the metadata copy rather than treating
+    // "unknown" as "unset". The column wins whenever it is set, so
+    // clearing metadata can no longer reopen a frozen DOB.
+    existing =
+      req.authSession && typeof req.authSession.dateOfBirth === "string"
+        ? req.authSession.dateOfBirth
+        : null;
+  }
   if (existing) {
     if (existing === dateOfBirth) return res.json({ ok: true });
     return res.status(400).json({ success: false, error: "Date of birth is already set and cannot be changed" });
@@ -281,20 +355,31 @@ router.post("/auth/profile/dob", trackingLimiter, requireUser, async (req, res) 
     console.log("❌ profile dob update failed:", updated.reason);
     return res.status(502).json({ success: false, error: "Could not save your date of birth — please try again" });
   }
+  // M1: record the DOB in the server-owned profiles column too
+  // (the gate requireUser reads). Best-effort and non-fatal: the
+  // app's ensureProfile records it on first login as well, and a
+  // failed write here must not fail a DOB save that already
+  // succeeded server-side (metadata).
+  const saved = await dbUpsert("profiles", { id: req.user.id, date_of_birth: dateOfBirth });
+  if (!saved.ok) console.log("❌ profile dob: profiles DOB write failed:", saved.reason);
   audit("profile.dob_set", { ip: req.ip });
   res.json({ ok: true });
 });
 
 // 🔑 LOGIN PRECHECK (2.4) — per-email attempt limiter in front of
-// password login. The app calls this BEFORE Supabase
-// signInWithPassword; each call consumes one attempt for that
-// email (10 / 15 min). Past the cap it answers 429 and the app must
-// not attempt the sign-in. It NEVER reveals whether the email
-// exists: no user lookup happens here, so the answer is identical
-// for registered and unregistered emails. Honest limitation: an
-// attacker calling Supabase Auth directly bypasses this entirely —
-// the real backstop is Supabase's own server-side login limits
-// (dashboard, CAN'T VERIFY from code).
+// password login. READ-ONLY since the M2 fix: it answers whether
+// the email's failed-attempt budget (10 / 15 min) is spent, without
+// counting the call — an unauthenticated caller can no longer burn
+// a victim's budget, and legitimate logins no longer spend one
+// either. Strikes are recorded only by POST /auth/login/failed,
+// which the client calls after a signInWithPassword actually
+// failed (Turnstile-gated there). No Turnstile here: a read costs
+// nothing, so there is nothing to gate. It NEVER reveals whether
+// the email exists: no user lookup happens here, so the answer is
+// identical for registered and unregistered emails. Honest
+// limitation: an attacker calling Supabase Auth directly bypasses
+// this entirely — the real backstop is Supabase's own server-side
+// login limits (dashboard, CAN'T VERIFY from code).
 router.post("/auth/login/precheck", trackingLimiter, async (req, res) => {
   const email = typeof req.body?.email === "string" ? req.body.email.trim() : "";
   if (!isValidEmail(email)) {
@@ -308,8 +393,92 @@ router.post("/auth/login/precheck", trackingLimiter, async (req, res) => {
   return res.json({ allowed: true });
 });
 
+// 🔑 LOGIN FAILED (M2) — records ONE failed login attempt for the
+// email. Called by the client ONLY after signInWithPassword failed.
+// Turnstile-gated (checkTurnstile, hard 400 once the secret is set)
+// so a solved challenge is the price of spending someone else's
+// budget; without it this endpoint would be the M2 hole again in a
+// new shape. The response never reveals whether the email exists.
+router.post("/auth/login/failed", trackingLimiter, async (req, res) => {
+  const email = typeof req.body?.email === "string" ? req.body.email.trim() : "";
+  if (!isValidEmail(email)) {
+    return res.status(400).json({ success: false, error: "Invalid email" });
+  }
+  if (!(await checkTurnstile(req, res))) return;
+  const { allowed, retryAfterSeconds } = await recordFailedLogin(email);
+  if (!allowed) {
+    res.set("Retry-After", String(retryAfterSeconds));
+    return res.status(429).json({ success: false, allowed: false, retryAfterSeconds });
+  }
+  return res.json({ success: true, allowed: true });
+});
+
+// 🔑 LOGIN LEGACY (H2) — one-time migration login for accounts
+// created before the derived-email flow, under a real email. The
+// client tries the derived sign-in first; only on
+// invalid-credentials does it call here with the same phone +
+// password. The server looks the phone up in profiles, verifies
+// the password against the LEGACY auth email via GoTrue's token
+// endpoint, and on success migrates the auth user to the derived
+// email (password untouched) and returns a session. Every failure
+// — no profile, no legacy email, wrong password, unconfigured
+// backend — answers ONE generic 400, so the endpoint never leaks
+// whether a legacy account exists for the phone. A derived-email
+// account is never migrated (its email already matches); its
+// failed derived sign-in stays a plain failure.
+router.post("/auth/login/legacy", phoneCodeLimiter, trackingLimiter, async (req, res) => {
+  const generic = { success: false, error: "Invalid phone number or password" };
+  const phone = normalizePhone(req.body.phone);
+  const password = typeof req.body.password === "string" ? req.body.password : "";
+  if (!phone || !password) {
+    return res.status(400).json(generic);
+  }
+  if (!dbStatus().configured) {
+    return res.status(400).json(generic);
+  }
+  const found = await dbSelectBy("profiles", "phone", phone);
+  if (!found.ok || typeof found.row?.email !== "string" || !found.row.email.includes("@")) {
+    return res.status(400).json(generic);
+  }
+  const legacyEmail = found.row.email;
+  const authEmail = phoneToAuthEmail(phone);
+  // Already a derived-email account: there is nothing to migrate,
+  // and the derived sign-in already failed — a plain failure.
+  if (legacyEmail.toLowerCase() === authEmail.toLowerCase()) {
+    return res.status(400).json(generic);
+  }
+  const checked = await signInWithPassword(legacyEmail, password);
+  if (!checked.ok || !checked.user?.id) {
+    audit("login.legacy_denied", { ip: req.ip });
+    return res.status(400).json(generic);
+  }
+  const migrated = await adminUpdateUserEmail(checked.user.id, authEmail);
+  if (!migrated.ok) {
+    console.log("❌ legacy login: email migration failed:", migrated.reason);
+    return res.status(502).json({ success: false, error: "Could not complete sign-in — please try again" });
+  }
+  audit("login.legacy_migrated", { ip: req.ip });
+  res.json({
+    success: true,
+    accessToken: checked.accessToken,
+    refreshToken: checked.refreshToken,
+    user: checked.user,
+  });
+});
+
 // 📲 LOGIN REQUEST CODE — SMS the 6-digit login code (R1h). The
 // email is never returned here; only a verified code (below) earns it.
+//
+// L1 (retained, not deleted): the app no longer calls the login-OTP
+// endpoints — phone login is direct mobile+password, and the client
+// functions (requestLoginCode/verifyLoginCode) were deleted. These
+// routes STAY because they are covered by Backend/tests/
+// loginRoutes.test.js and the OTP login path is still a valid
+// fallback if password login is ever disabled; deleting them would
+// drop tested behaviour for no security gain (they are
+// Turnstile-gated, rate-limited, and return nothing without a
+// verified code). Revisit only with an explicit decision to drop
+// OTP login entirely.
 router.post(
   "/auth/login/request-code",
   phoneCodeLimiter,
@@ -324,11 +493,14 @@ router.post(
 );
 
 // ✅ LOGIN VERIFY CODE — returns {email} ONLY after a verified code
-// (R1h). Every failure is one generic 400 (R1i): wrong/expired code,
-// no account for the phone, and lookup errors all read the same —
-// the caller proved they own the phone, but nothing about whether
-// an account exists may leak through the response shape. Lookup is
-// by exact normalized phone only (no suffix fallback).
+// (R1h). M3: the returned email is the DERIVED auth email
+// (<digits>@phone.safelife.app) — the profiles row holds the contact
+// email, which GoTrue cannot sign in with. Every failure is one
+// generic 400 (R1i): wrong/expired code, no account for the phone,
+// and lookup errors all read the same — the caller proved they own
+// the phone, but nothing about whether an account exists may leak
+// through the response shape. Lookup is by exact normalized phone
+// only (no suffix fallback).
 router.post("/auth/login/verify-code", phoneCodeLimiter, trackingLimiter, async (req, res) => {
   const phone = normalizePhone(req.body.phone);
   const code = req.body.code;
@@ -357,18 +529,27 @@ router.post("/auth/login/verify-code", phoneCodeLimiter, trackingLimiter, async 
     return res.status(400).json({ success: false, error: VERIFY_FAILED });
   }
   audit("login.verified", { ip: req.ip });
-  res.json({ success: true, email: found.row.email });
+  // M3: the profiles row holds the CONTACT email, which is not the
+  // auth identity — phone accounts sign in under the derived email
+  // computed server-side from the verified phone.
+  res.json({ success: true, email: phoneToAuthEmail(phone) });
 });
 
 // 📧 FORGOT PASSWORD — server-side reset (2.3). The server looks up
-// the email and triggers Supabase's reset email when one exists.
-// The response is ALWAYS the same generic success, hit or miss —
-// existence must never leak. A DB outage or a failed reset send is
-// logged server-side only, never reflected in the response.
+// the account and mints a recovery link for it. The response is
+// ALWAYS the same generic success, hit or miss — existence must
+// never leak. A DB outage or a failed link mint is logged
+// server-side only, never reflected in the response.
 // Run-3 fix round 3 (6.3): Turnstile runs BEFORE any phone lookup
 // or reset send — same checkTurnstile helper as signup/login (hard
 // 400 when configured, fail-open while TURNSTILE_SECRET_KEY unset).
-router.post("/auth/forgot-password", phoneCodeLimiter, trackingLimiter, async (req, res) => {
+// M7: resetLimiter caps resets at 10/day per phone (the link goes
+// to a contact_email the server never verified). The destination is
+// UNVERIFIED until a contact_email verification flow exists — that
+// needs Brevo + a design decision (owner step), so no half
+// verification flow is built here; the reset still goes to the
+// stored address, and the gap stays visible rather than assumed away.
+router.post("/auth/forgot-password", resetLimiter, phoneCodeLimiter, trackingLimiter, async (req, res) => {
   const generic = { success: true, message: "If an account exists for this number, a password reset link has been sent." };
   const phone = normalizePhone(req.body.phone);
   if (!phone) {
@@ -386,13 +567,49 @@ router.post("/auth/forgot-password", phoneCodeLimiter, trackingLimiter, async (r
     }
     return res.json(generic);
   }
-  const email = found.row?.email;
-  if (typeof email !== "string" || !email.includes("@")) {
-    return res.json(generic);
-  }
-  const sent = await recoverPassword(email);
-  if (!sent.ok) {
-    console.log("❌ forgot-password reset send failed:", sent.reason);
+  // H1: phone accounts exist in Auth ONLY under the derived email
+  // `<digits>@phone.safelife.app` (computed server-side from the
+  // normalized phone — never a client claim). GoTrue recovery on
+  // the contact email matches nothing, so the old recoverPassword
+  // call sent nothing. Mint a recovery link for the derived auth
+  // user via the Admin API instead, with redirect_to = the app's
+  // reset screen (without it the link lands on the Supabase Site
+  // URL). The link itself is NEVER logged — it resets the password.
+  // DELIVERY GAP (owner step): no mail service exists in the
+  // backend, so the link cannot yet be emailed to the contact
+  // address. Until a mail integration (Brevo key) is wired, the
+  // user cannot receive the link — the mint succeeds, delivery does
+  // not. The response stays the generic success either way.
+  const minted = await generateRecoveryLink(phone);
+  if (!minted.ok) {
+    console.log("❌ forgot-password recovery link mint failed:", minted.reason);
+    // H2 legacy accounts: no auth user exists under the derived
+    // email (they registered with a real email before the phone
+    // flow). Fall back to GoTrue recovery on the contact email —
+    // GoTrue answers 200 without sending when no auth user holds
+    // that address, so this leaks nothing and only ever sends to a
+    // real legacy account.
+    const contactEmail = found.row?.email;
+    if (typeof contactEmail === "string" && contactEmail.includes("@")) {
+      const sent = await recoverPassword(contactEmail);
+      if (!sent.ok) {
+        console.log("❌ forgot-password legacy reset send failed:", sent.reason);
+      }
+    }
+  } else if (minted.link) {
+    // H1: the link is minted — deliver it to the CONTACT email via
+    // Brevo (services/mailer.js). Without a configured mailer the
+    // link still cannot be delivered; warn loudly so the gap stays
+    // visible in logs instead of silently dropping the reset. The
+    // response stays the generic success either way; the link itself
+    // is never logged.
+    const sent = await sendPasswordResetLink({ to: found.row?.email, link: minted.link });
+    if (!sent.ok) {
+      console.warn(
+        "⚠️  forgot-password: recovery link minted but not delivered to the contact email — " +
+          `mail reason: ${sent.reason}. Set BREVO_API_KEY + BREVO_SENDER_EMAIL to close H1.`
+      );
+    }
   }
   audit("password.reset_requested", { ip: req.ip });
   res.json(generic);
@@ -435,14 +652,27 @@ const SESSION_FRESH_MS = 15 * 60 * 1000;
 const isSessionFresh = (req) => {
   const now = Date.now();
   const s = req.authSession || {};
+  // M6: freshness comes from lastSignInAt only. The old tokenIat
+  // fallback was defeated by token refresh — every refresh minted
+  // a fresh iat, so a session was "fresh" forever and the re-auth
+  // gate never fired.
   if (typeof s.lastSignInAt === "string") {
     const t = Date.parse(s.lastSignInAt);
     if (Number.isFinite(t) && now - t < SESSION_FRESH_MS) return true;
   }
-  if (typeof s.tokenIat === "number" && now - s.tokenIat * 1000 < SESSION_FRESH_MS) return true;
   return false;
 };
 
+// M-18: this route stays on the default (SOS) age-gate mode, NOT
+// strict — on purpose. Strict fails closed on a NULL DOB or a DB
+// error, and the profiles.date_of_birth migration is still
+// UNAPPLIED live, so the column is NULL/absent for most accounts:
+// strict here would lock DOB-less users out of deleting their own
+// account (a privacy trap, not a protection). Enable
+// requireUser({ dobGate: 'strict' }) on the non-emergency routes
+// only after the migration is applied and DOB backfill coverage is
+// confirmed — the mechanism is implemented and tested in
+// middleware/requireUser.js + tests/requireUser.test.js.
 router.delete("/auth/account", trackingLimiter, requireUser, async (req, res) => {
   const userId = req.user.id;
   if (!isSessionFresh(req)) {

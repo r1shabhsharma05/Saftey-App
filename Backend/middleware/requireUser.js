@@ -19,6 +19,8 @@
 // services/delivery.js, services/journeyEscalation.js) and are
 // untouched by this change.
 const { verifyUserToken } = require("../services/supabaseAuth");
+const { dbSelectOne } = require("../services/supabaseDb");
+const { ageYearsFromDob } = require("../services/ageFromDob");
 
 const bearerToken = (req) => {
   const h = req.header("authorization") || "";
@@ -26,7 +28,27 @@ const bearerToken = (req) => {
   return m ? m[1].trim() : "";
 };
 
-const requireUser = async (req, res, next) => {
+const requireUser = (reqOrOptions, res, next) => {
+  // M-18: the age gate splits by route. Called as plain middleware
+  // (requireUser) it keeps the old SOS behaviour — fail OPEN on a
+  // NULL DOB or a DB error, so a missing column or a DB outage never
+  // locks anyone out of SOS. Called as requireUser({ dobGate:
+  // 'strict' }) it FAILS CLOSED instead: a NULL DOB or a DB error
+  // is a 401. Strict is for account creation / non-emergency routes
+  // (DELETE /auth/account); the SOS/alert creation path stays
+  // fail-open on purpose. Detection: Express calls middleware with
+  // (req, res, next) — a req never carries a dobGate key.
+  if (
+    reqOrOptions &&
+    typeof reqOrOptions === "object" &&
+    typeof reqOrOptions.dobGate === "string"
+  ) {
+    return dobGateMiddleware(reqOrOptions.dobGate);
+  }
+  return dobGateMiddleware("sos")(reqOrOptions, res, next);
+};
+
+const dobGateMiddleware = (dobGate) => async (req, res, next) => {
   const token = bearerToken(req);
   if (!token) {
     return res.status(401).json({ success: false, error: "Unauthorized" });
@@ -43,6 +65,33 @@ const requireUser = async (req, res, next) => {
   // dateOfBirth is the H15 age-gate value from user_metadata, when
   // set — POST /auth/profile/dob reads it to enforce immutability.
   req.authSession = { lastSignInAt: lastSignInAt || null, tokenIat: tokenIat || null, phone: phone || null, dateOfBirth: dateOfBirth || null };
+  // M1: server-side age gate. The DOB lives in the server-owned
+  // profiles.date_of_birth column — the user_metadata copy is
+  // user-writable via updateUser, so it is NOT a gate. Reject when
+  // the column is SET and the age is < 13. NULL (not yet recorded)
+  // and any DB error FAIL OPEN under 'sos' — a missing column or a
+  // DB outage must not lock legitimate users out of SOS — and FAIL
+  // CLOSED under 'strict': without a recorded 13+ DOB the request
+  // is not provably an adult account, so non-emergency routes
+  // refuse it.
+  const profile = await dbSelectOne("profiles", user.id);
+  if (!profile.ok) {
+    if (dobGate === "strict") {
+      return res.status(401).json({ success: false, error: "Unauthorized" });
+    }
+    return next();
+  }
+  if (typeof profile.row?.date_of_birth === "string") {
+    const age = ageYearsFromDob(profile.row.date_of_birth);
+    if (age !== null && age < 13) {
+      return res.status(401).json({ success: false, error: "Unauthorized" });
+    }
+    return next();
+  }
+  // No DOB on the profiles row.
+  if (dobGate === "strict") {
+    return res.status(401).json({ success: false, error: "Unauthorized" });
+  }
   return next();
 };
 

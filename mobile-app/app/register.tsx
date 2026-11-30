@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -17,18 +17,20 @@ import { supabase } from '../utils/supabase';
 import { showAppDialog } from '../utils/dialog';
 import { ensureProfile, friendlyAuthError } from '../utils/auth';
 import { getBackendUrl } from '../utils/backendUrl';
-import { checkLoginPrecheck, submitProfileDob } from '../utils/phoneAuth';
+import { checkLoginPrecheck, submitProfileDob, requestSignupCode, verifySignupCode, completeSignup } from '../utils/phoneAuth';
 import { validateDateOfBirth } from '../utils/dob';
-import { DEFAULT_COUNTRY, nationalDigitsValid, toE164, type CountryOption } from '../utils/phone';
+import { DEFAULT_COUNTRY, nationalDigitsValid, phoneValidationError, toE164, type CountryOption } from '../utils/phone';
 import { PRIVACY_URL, TERMS_URL } from '../constants/legal';
 import { phoneToAuthEmail } from '../utils/phoneAuthEmail';
 import GlobeWireframe from '../components/GlobeWireframe';
+import OtpCubes, { type OtpPhase } from '../components/OtpCubes';
+import TurnstileWidget, { type TurnstileWidgetHandle } from '../components/TurnstileWidget';
 import AuthInput from '../components/auth/Input';
 import AuthButton from '../components/auth/Button';
 import CountryPicker from '../components/auth/CountryPicker';
 import SocialButton, { OrDivider } from '../components/auth/SocialButton';
 import { signInWithGoogle } from '../utils/googleAuth';
-import { setDobBackfillInProgress, refreshSessionWithDob } from '../utils/dobGate';
+import { setDobBackfillInProgress, refreshSessionWithDob, persistDobBackfill, clearDobBackfillIntent } from '../utils/dobGate';
 import { AuthTheme } from '../constants/auth-theme';
 
 const BACKEND_URL = getBackendUrl();
@@ -39,12 +41,15 @@ const BACKEND_URL = getBackendUrl();
  * the Sign in / Create account toggle, white Google button, and
  * the white submit button.
  *
- * Signup is direct — no OTP, no SMS code. The account is created
- * straight in Supabase under the synthetic phone email
- * (utils/phoneAuthEmail), with the real email kept in metadata
- * (contact_email) for contact. Email confirmation is OFF
- * (Supabase mailer_autoconfirm), so signIn returns a session
- * immediately; there is no verify-email step anywhere in this flow.
+ * Signup is proof-gated (C1): details first, then the 6-digit SMS
+ * code (OtpCubes) — the account is created server-side only after
+ * the phone is proven (completeSignup with the proof token), under
+ * the derived auth email (utils/phoneAuthEmail). The real email is
+ * the contact email only (metadata contact_email + profiles row),
+ * never the auth identity. There is no direct client signUp here —
+ * a caller who never verified the phone cannot create an account.
+ * Login stays direct mobile+password (login.tsx); only signup got
+ * its proof back.
  */
 export default function RegisterScreen() {
   const router = useRouter();
@@ -56,11 +61,43 @@ export default function RegisterScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   // H15 age gate: YYYY-MM-DD, validated client-side (age >= 13)
-  // before any signup attempt; sent as `dateOfBirth` at
-  // signup/complete (the server re-checks it).
+  // before any signup attempt. The server re-checks it in
+  // signup/complete (H15) — the proof-gated signup is server-side,
+  // so this client check is the early copy only, not the gate.
   const [dateOfBirth, setDateOfBirth] = useState('');
   const [loading, setLoading] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
+  // H3/M2: Turnstile token for the code request + the post-signup
+  // sign-in precheck. The signup itself is proof-gated server-side
+  // (C1) — the token is defence-in-depth, not the gate. M-03: the
+  // widget ref resets the challenge after each verified use, so a
+  // spent single-use token is never reused.
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const turnstileRef = useRef<TurnstileWidgetHandle | null>(null);
+  // C1: two stages — details first, then the SMS code. The account
+  // is created server-side only after the phone is proven; there is
+  // no direct client signUp on this screen anymore.
+  const [stage, setStage] = useState<'details' | 'code'>('details');
+  const [otpPhase, setOtpPhase] = useState<OtpPhase>('idle');
+  const [otpError, setOtpError] = useState<string | null>(null);
+  const [otpNonce, setOtpNonce] = useState(0);
+  const [codeBusy, setCodeBusy] = useState(false);
+  // L-12: client-side attempt backoff for code verification — the
+  // server kills the code after 5 wrong guesses, but the client
+  // must not let a user hammer it without pause either. Each failed
+  // verify doubles the wait (2s, 4s, 8s cap) before the next
+  // attempt is accepted; success resets the count.
+  const otpAttemptsRef = useRef(0);
+  const otpCooldownUntilRef = useRef(0);
+
+  // L6: ensureProfile can fail (network/RLS) — surface it instead
+  // of swallowing it. The account still works without the row, so
+  // this warns and continues; it never blocks entry.
+  const warnProfileNotSaved = () =>
+    showAppDialog(
+      'Profile Not Saved',
+      'Your account was created, but your profile could not be saved. Your name may show as unknown on SOS alerts — please contact support.'
+    );
 
   const handleGoogle = async () => {
     // In-flight guard: rapid taps used to stack multiple auth browser
@@ -73,8 +110,13 @@ export default function RegisterScreen() {
       // backfill attempt — arm the guard BEFORE the OAuth flow
       // starts, so the root layout's DOB backstop cannot sign the
       // fresh session out while the POST below is in flight.
-      // Cleared in the finally below on every exit.
-      if (validateDateOfBirth(dateOfBirth).ok) setDobBackfillInProgress(true);
+      // Cleared in the finally below on every exit. L7: persist
+      // the typed DOB too — on web the redirect reloads the page.
+      const dobCheck = validateDateOfBirth(dateOfBirth);
+      if (dobCheck.ok) {
+        setDobBackfillInProgress(true);
+        persistDobBackfill(dobCheck.iso);
+      }
       const { error } = await signInWithGoogle();
       if (error) {
         showAppDialog('Google Sign-Up Unavailable', error);
@@ -91,7 +133,7 @@ export default function RegisterScreen() {
       const metaDob = (user.user_metadata as Record<string, unknown> | undefined)?.date_of_birth;
       if (typeof metaDob === 'string' && validateDateOfBirth(metaDob).ok) {
         // DOB already on record — skip the prompt and the POST.
-        await ensureProfile(user);
+        if (!(await ensureProfile(user))) warnProfileNotSaved();
         return;
       }
       // No DOB on record: the DOB field on this screen is the prompt
@@ -122,6 +164,9 @@ export default function RegisterScreen() {
         );
         return;
       }
+      // DOB saved server-side — the persisted backfill intent is
+      // spent, so clear it (it must not re-prompt on next launch).
+      clearDobBackfillIntent();
       // DOB saved server-side — pull it into the local JWT before
       // the layout's DOB backstop re-checks (see
       // refreshSessionWithDob in utils/dobGate.ts). A failed refresh
@@ -136,7 +181,7 @@ export default function RegisterScreen() {
         );
         return;
       }
-      await ensureProfile(refreshed);
+      if (!(await ensureProfile(refreshed))) warnProfileNotSaved();
       // On success the root layout's auth listener navigates to the tabs.
     } catch (e: any) {
       showAppDialog('Google Sign-Up Unavailable', friendlyAuthError(e));
@@ -146,15 +191,14 @@ export default function RegisterScreen() {
     }
   };
 
-  // Direct sign-up: no OTP, no SMS code. The account is created
-  // straight in Supabase under the synthetic phone email
-  // (utils/phoneAuthEmail) — email confirmation is OFF
-  // (mailer_autoconfirm), so signUp returns a session at once.
-  // The real email is stored in metadata (contact_email) and in
-  // the profiles row for contact; it is never the auth identity.
-  const handleRegister = async () => {
+  // Shared validation for the details form: returns the cleaned
+  // values on success, null after showing the dialog on failure.
+  // The server re-checks DOB >= 13 inside signup/complete (H15) —
+  // this is the client-side copy only.
+  const validateDetails = () => {
     const cleanEmail = email.trim().toLowerCase();
     const cleanFirst = firstName.trim();
+    const cleanLast = lastName.trim();
     const cleanPhone = phone.trim();
 
     if (!cleanFirst || !cleanEmail || !password || !cleanPhone || !dateOfBirth.trim()) {
@@ -162,92 +206,244 @@ export default function RegisterScreen() {
         'Missing Details',
         'Please fill in your name, phone, email, password and date of birth.'
       );
-      return;
+      return null;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       showAppDialog('Invalid Email', 'Please enter a valid email address.');
-      return;
+      return null;
     }
-    if (!/^[a-zA-Z\s]+$/.test(cleanFirst)) {
-      showAppDialog('Invalid Name', 'Name can only contain letters and spaces.');
-      return;
+    // L6: Unicode letters + marks, hyphen, apostrophe, spaces — the
+    // old /^[a-zA-Z\s]+$/ rejected hyphenated, apostrophised and
+    // non-Latin names. Same rule server-side in signup/complete.
+    const NAME_RE = /^[\p{L}\p{M}'’\- ]+$/u;
+    if (!NAME_RE.test(cleanFirst)) {
+      showAppDialog('Invalid Name', 'Name can only contain letters, spaces, hyphens and apostrophes.');
+      return null;
+    }
+    // L6: last name was never validated — any string landed in
+    // user_metadata and then in profiles/SOS contexts. Same rule as
+    // first name, when one is given (it is optional).
+    if (cleanLast && !NAME_RE.test(cleanLast)) {
+      showAppDialog('Invalid Name', 'Name can only contain letters, spaces, hyphens and apostrophes.');
+      return null;
     }
     if (!nationalDigitsValid(country.dial, cleanPhone)) {
       showAppDialog(
         'Invalid Phone',
-        country.dial === '+91'
-          ? 'Please enter a valid 10-digit Indian mobile number.'
-          : 'Please enter a valid phone number for the selected country.'
+        phoneValidationError(country.dial, cleanPhone) ||
+          'Please enter a valid phone number for the selected country.'
       );
-      return;
+      return null;
     }
-    if (password.length < 6) {
-      showAppDialog('Weak Password', 'Password must be at least 6 characters long.');
-      return;
+    // H3: minimum 8, not 6 — a 6-character password is the only bar
+    // for accounts whose recovery is already broken (H1).
+    if (password.length < 8) {
+      showAppDialog('Weak Password', 'Password must be at least 8 characters long.');
+      return null;
     }
-    // H15: age gate runs BEFORE any signup attempt — no account is
-    // created for an under-13 user.
+    // H15: age gate runs BEFORE any code is requested — no code is
+    // spent on an under-13 signup.
     const dob = validateDateOfBirth(dateOfBirth);
     if (!dob.ok) {
       showAppDialog('Age Requirement', dob.error);
+      return null;
+    }
+    return { cleanEmail, cleanFirst, cleanLast, e164Phone: toE164(country.dial, cleanPhone), dob };
+  };
+
+  // C1 step 1: validate the details, then SMS the 6-digit code to
+  // the phone. Nothing is created here — the account exists only
+  // after the code is verified and completeSignup runs.
+  const handleSendCode = async () => {
+    const details = validateDetails();
+    if (!details || loading || codeBusy) return;
+    setCodeBusy(true);
+    try {
+      const res = await requestSignupCode(BACKEND_URL, details.e164Phone, turnstileToken ?? undefined);
+      // M-03: the token just spent is single-use — reset the widget
+      // so the next call gets a fresh one.
+      turnstileRef.current?.reset();
+      if (!res.reached) {
+        showAppDialog('No Connection', 'Could not reach the SafeLife servers. Check your internet and try again.');
+        return;
+      }
+      if (res.sent) {
+        setStage('code');
+        setOtpPhase('idle');
+        setOtpError(null);
+        return;
+      }
+      // Honest degradation, same as the guardian flow: SMS is not
+      // configured yet (the standing httpSMS blocker) — nothing is
+      // created, verification waits for the gateway.
+      if (res.reason === 'channel-not-configured') {
+        showAppDialog(
+          'SMS Not Set Up Yet',
+          'SafeLife cannot send the verification code until the SMS gateway is connected. Please try again once it is live.'
+        );
+        return;
+      }
+      showAppDialog('Code Not Sent', res.error || 'The code could not be sent. Please try again.');
+    } finally {
+      setCodeBusy(false);
+    }
+  };
+
+  // Resend: a fresh code for the same verified details. The old
+  // code (if any) is overwritten server-side.
+  const handleResendCode = async () => {
+    const details = validateDetails();
+    if (!details || codeBusy) return;
+    setCodeBusy(true);
+    try {
+      const res = await requestSignupCode(BACKEND_URL, details.e164Phone, turnstileToken ?? undefined);
+      // M-03: the token just spent is single-use — reset the widget
+      // so the next call gets a fresh one.
+      turnstileRef.current?.reset();
+      if (!res.reached) {
+        showAppDialog('No Connection', 'Could not reach the SafeLife servers. Check your internet and try again.');
+        return;
+      }
+      if (res.sent) {
+        setOtpNonce((n) => n + 1);
+        return;
+      }
+      if (res.reason === 'channel-not-configured') {
+        showAppDialog(
+          'SMS Not Set Up Yet',
+          'SafeLife cannot send the verification code until the SMS gateway is connected. Please try again once it is live.'
+        );
+        return;
+      }
+      showAppDialog('Code Not Sent', res.error || 'The code could not be sent. Please try again.');
+    } finally {
+      setCodeBusy(false);
+    }
+  };
+
+  // C1 step 2: the 6 digits arrive complete from OtpCubes; the
+  // verdict is ONLY the server endpoint — no local comparison.
+  // On success the proof is spent at completeSignup, then the user
+  // signs in with the derived email and lands in the app.
+  const handleCodeComplete = async (submitted: string) => {
+    if (!/^\d{6}$/.test(submitted)) return;
+    // L-12: growing backoff between failed verifies — the next
+    // attempt before the cooldown ends is refused with the wait
+    // shown, instead of hammering the server.
+    const now = Date.now();
+    if (now < otpCooldownUntilRef.current) {
+      const waitSecs = Math.ceil((otpCooldownUntilRef.current - now) / 1000);
+      showAppDialog(
+        'Too Many Attempts',
+        `Please wait ${waitSecs} second${waitSecs === 1 ? '' : 's'} before trying the code again.`
+      );
+      setOtpNonce((n) => n + 1);
       return;
     }
+    const details = validateDetails();
+    if (!details) {
+      // Details changed mid-flow (the form is hidden on the code
+      // stage, so this should not happen) — send the user back to
+      // fix them instead of verifying against stale values.
+      setStage('details');
+      return;
+    }
+    setOtpPhase('verifying');
+    setOtpError(null);
+    setCodeBusy(true);
+    try {
+      const verified = await verifySignupCode(BACKEND_URL, details.e164Phone, submitted);
+      if (!verified.reached) {
+        showAppDialog('No Connection', 'Could not reach the SafeLife servers. Check your internet and try again.');
+        setOtpPhase('idle');
+        setOtpNonce((n) => n + 1);
+        return;
+      }
+      if (!verified.success || !verified.proof) {
+        // L-12: failed verify — double the wait for the next try
+        // (2s, 4s, 8s cap). The server kills the code after 5 wrong
+        // guesses; this keeps the client from burning them at once.
+        otpAttemptsRef.current += 1;
+        const delayMs = Math.min(2000 * 2 ** (otpAttemptsRef.current - 1), 8000);
+        otpCooldownUntilRef.current = Date.now() + delayMs;
+        setOtpError(verified.error || 'That code isn’t right. Please try again.');
+        setOtpPhase('error');
+        return;
+      }
+      // Success resets the backoff — the next signup starts clean.
+      otpAttemptsRef.current = 0;
+      otpCooldownUntilRef.current = 0;
+      setOtpPhase('success');
+      const done = await completeSignup(BACKEND_URL, {
+        proof: verified.proof,
+        email: details.cleanEmail,
+        password,
+        name: details.cleanFirst + (details.cleanLast ? ` ${details.cleanLast}` : ''),
+        firstName: details.cleanFirst,
+        lastName: details.cleanLast,
+        phone: details.e164Phone,
+        dateOfBirth: details.dob.iso,
+      });
+      if (!done.reached) {
+        showAppDialog('No Connection', 'Could not reach the SafeLife servers. Check your internet and try again.');
+        setStage('details');
+        return;
+      }
+      if (!done.success) {
+        // The proof may be spent or invalid — a fresh code is needed.
+        showAppDialog('Sign Up Failed', done.error || 'Your account could not be created. Please request a new code and try again.');
+        setStage('details');
+        return;
+      }
+      await handleSignInAfterComplete(details.e164Phone);
+    } finally {
+      setCodeBusy(false);
+    }
+  };
 
-    const e164Phone = toE164(country.dial, cleanPhone);
+  // After a successful completeSignup the account exists under the
+  // derived email — sign in with it (direct mobile+password login,
+  // unchanged) and land in the app.
+  const handleSignInAfterComplete = async (e164Phone: string) => {
     const authEmail = phoneToAuthEmail(e164Phone);
     setLoading(true);
     try {
-      const { data, error } = await supabase.auth.signUp({
-        email: authEmail,
-        password,
-        options: {
-          data: {
-            first_name: cleanFirst,
-            last_name: lastName.trim(),
-            phone: e164Phone,
-            contact_email: cleanEmail,
-            date_of_birth: dob.iso,
-          },
-        },
-      });
-      if (error) {
-        showAppDialog('Sign Up Failed', friendlyAuthError(error));
+      const precheck = await checkLoginPrecheck(BACKEND_URL, authEmail);
+      if (!precheck.allowed) {
+        showAppDialog(
+          'Too Many Attempts',
+          precheck.retryAfterSeconds
+            ? `Too many login attempts for this account. Try again in ${precheck.retryAfterSeconds} seconds.`
+            : 'Too many login attempts for this account. Try again later.'
+        );
         return;
       }
-      let user = data.user;
-      // Autoconfirm is on, so a session is expected at once. If it
-      // is missing, try a direct sign-in once before giving up.
-      if (!data.session || !user) {
-        const precheck = await checkLoginPrecheck(BACKEND_URL, authEmail);
-        if (!precheck.allowed) {
-          showAppDialog(
-            'Too Many Attempts',
-            precheck.retryAfterSeconds
-              ? `Too many login attempts for this account. Try again in ${precheck.retryAfterSeconds} seconds.`
-              : 'Too many login attempts for this account. Try again later.'
-          );
-          return;
-        }
-        const res = await supabase.auth.signInWithPassword({
-          email: authEmail,
-          password,
-        });
-        if (res.error || !res.data.session || !res.data.user) {
-          showAppDialog(
-            'Sign Up Incomplete',
-            'Your account was created but sign-in did not finish. Please try logging in.'
-          );
-          return;
-        }
-        user = res.data.user;
+      const res = await supabase.auth.signInWithPassword({
+        email: authEmail,
+        password,
+      });
+      if (res.error || !res.data.session || !res.data.user) {
+        showAppDialog(
+          'Sign Up Incomplete',
+          'Your account was created but sign-in did not finish. Please try logging in.'
+        );
+        return;
       }
-      await ensureProfile(user);
+      if (!(await ensureProfile(res.data.user))) warnProfileNotSaved();
       router.replace('/(tabs)');
     } catch (e: any) {
       showAppDialog('Sign Up Failed', friendlyAuthError(e));
     } finally {
       setLoading(false);
     }
+  };
+
+  // OtpCubes calls this after its error animation played out: the
+  // cubes spring back, the boxes clear, entry starts over.
+  const handleOtpReset = () => {
+    setOtpPhase('idle');
+    setOtpError(null);
+    setOtpNonce((n) => n + 1);
   };
 
   return (
@@ -274,6 +470,8 @@ export default function RegisterScreen() {
           </Animated.View>
 
           <Animated.View entering={FadeInUp.delay(180).duration(500)} style={styles.card}>
+            {stage === 'details' ? (
+              <>
             <View style={styles.toggleRow}>
               <Pressable
                 style={styles.toggleBtn}
@@ -353,10 +551,12 @@ export default function RegisterScreen() {
             />
             <Text style={styles.dobHint}>You must be at least 13 years old to create an account.</Text>
 
+            <TurnstileWidget ref={turnstileRef} onToken={setTurnstileToken} />
+
             <AuthButton
-              title="Sign Up"
-              onPress={handleRegister}
-              loading={loading}
+              title="Send Code"
+              onPress={handleSendCode}
+              loading={codeBusy}
               variant="white"
               style={styles.cta}
             />
@@ -367,6 +567,34 @@ export default function RegisterScreen() {
                 <Text style={styles.switchLink}>Log In</Text>
               </Pressable>
             </View>
+              </>
+            ) : (
+              <>
+                <OtpCubes
+                  phone={toE164(country.dial, phone.trim())}
+                  phase={otpPhase}
+                  errorMessage={otpError}
+                  busy={codeBusy}
+                  resetNonce={otpNonce}
+                  onCodeComplete={handleCodeComplete}
+                  onResend={handleResendCode}
+                  onReset={handleOtpReset}
+                />
+                <View style={styles.switchRow}>
+                  <Pressable
+                    onPress={() => {
+                      setStage('details');
+                      setOtpPhase('idle');
+                      setOtpError(null);
+                      setOtpNonce((n) => n + 1);
+                    }}
+                    hitSlop={8}
+                  >
+                    <Text style={styles.switchLink}>Change phone number</Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
           </Animated.View>
 
           <View style={styles.termsRow}>
@@ -421,6 +649,11 @@ const styles = StyleSheet.create({
     borderColor: '#27272a',
     borderRadius: 16,
     padding: 24,
+    // E6: desktop auth screens were full-width cards — cap the card
+    // and centre it instead.
+    maxWidth: 480,
+    width: '100%',
+    alignSelf: 'center',
   },
   toggleRow: {
     flexDirection: 'row',
@@ -441,7 +674,10 @@ const styles = StyleSheet.create({
   toggleActiveText: { color: '#000', fontFamily: AuthTheme.fonts.label, fontSize: 14 },
   row: { flexDirection: 'row', gap: 12 },
   half: { flex: 1 },
-  phoneRow: { flexDirection: 'row', gap: 10, marginTop: 14, alignItems: 'flex-start' },
+  // E3: same as login.tsx — the picker is inside phoneRow and the
+  // email field below it is a later sibling, so the row itself must
+  // stack above the fields below it.
+  phoneRow: { flexDirection: 'row', gap: 10, marginTop: 14, alignItems: 'flex-start', zIndex: 10, elevation: 10 },
   phoneInput: { flex: 1 },
   fieldGap: { marginTop: 14 },
   dobHint: {

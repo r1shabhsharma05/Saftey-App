@@ -103,3 +103,70 @@ test("owns: owner match passes, foreign fails, legacy null DENIED, no-user DENIE
   assert.equal(owns({}, "user-9"), false); // no req.user: deny, no compat path
   assert.equal(owns(null, "user-7"), false);
 });
+
+// --- M-18: dobGate split — fail-open for SOS, fail-closed for strict ---
+
+const { _setDbTransport } = require("../services/supabaseDb");
+
+// A second route mounted with strict mode; the /jwt-only route above
+// stays on the default (SOS) mode.
+const strictApp = express();
+strictApp.get(
+  "/strict-only",
+  requireUser({ dobGate: "strict" }),
+  (req, res) => res.json({ success: true, user: req.user })
+);
+let strictServer;
+let strictBase;
+before(async () => {
+  strictServer = strictApp.listen(0, "127.0.0.1");
+  await new Promise((resolve) => strictServer.once("listening", resolve));
+  strictBase = `http://127.0.0.1:${strictServer.address().port}`;
+});
+after(async () => {
+  await new Promise((resolve) => strictServer.close(resolve));
+  _setDbTransport(null);
+});
+
+const getStrict = (path, headers = {}) =>
+  fetch(`${strictBase}${path}`, { headers }).then(async (r) => ({
+    status: r.status,
+    body: await r.json().catch(() => null),
+  }));
+
+// Drives the profiles lookup requireUser performs: rows=null means
+// "no row / DB error" (transport answers no rows), a row object
+// means the DOB on record.
+const setProfileDob = (dob) => {
+  process.env.SUPABASE_SERVICE_ROLE_KEY = "test-service-key";
+  _setDbTransport(async (call) => {
+    if (call.method === "GET" && call.url.includes("/rest/v1/profiles?")) {
+      return { data: dob === null ? [] : [{ id: "user-7", date_of_birth: dob }] };
+    }
+    return { data: [] };
+  });
+};
+
+test("M-18 strict: no DOB on record → 401 (fail-closed); default mode → 200 (fail-open)", async () => {
+  setProfileDob(null);
+  const strict = await getStrict("/strict-only", { Authorization: "Bearer good-jwt" });
+  assert.equal(strict.status, 401);
+  const def = await get("/jwt-only", { Authorization: "Bearer good-jwt" });
+  assert.equal(def.status, 200);
+});
+
+test("M-18 strict: adult DOB on record → 200; under-13 DOB → 401 in both modes", async () => {
+  setProfileDob("2000-01-01");
+  assert.equal((await getStrict("/strict-only", { Authorization: "Bearer good-jwt" })).status, 200);
+  setProfileDob("2015-06-15");
+  assert.equal((await getStrict("/strict-only", { Authorization: "Bearer good-jwt" })).status, 401);
+  assert.equal((await get("/jwt-only", { Authorization: "Bearer good-jwt" })).status, 401);
+});
+
+test("M-18 strict: DB unconfigured → 401 (fail-closed); default mode → 200 (fail-open)", async () => {
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  _setDbTransport(null);
+  assert.equal((await getStrict("/strict-only", { Authorization: "Bearer good-jwt" })).status, 401);
+  assert.equal((await get("/jwt-only", { Authorization: "Bearer good-jwt" })).status, 200);
+  process.env.SUPABASE_SERVICE_ROLE_KEY = "test-service-key";
+});
