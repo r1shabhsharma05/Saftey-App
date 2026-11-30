@@ -27,6 +27,9 @@ export function friendlyAuthError(error: any): string {
     return 'Cannot reach the SafeLife servers. Check your internet connection and try again.';
   }
   const msg = error?.message || 'Something went wrong.';
+  if (/captcha/i.test(msg)) {
+    return 'Please complete the human verification above, then try again.';
+  }
   if (/invalid login credentials/i.test(msg)) {
     return 'Incorrect email or password. Please try again.';
   }

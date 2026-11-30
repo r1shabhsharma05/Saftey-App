@@ -57,9 +57,11 @@ export default function LoginScreen() {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
-  // H1/H3/M2: Turnstile token for the forgot-password call and for
-  // recording a failed login (POST /auth/login/failed). The
-  // precheck is read-only since the M2 fix and takes no token.
+  // H1/H3/M2: Turnstile token for the forgot-password call, for
+  // recording a failed login (POST /auth/login/failed), and — since
+  // Supabase CAPTCHA protection went on — for the sign-in request
+  // itself (options.captchaToken). The precheck is read-only since
+  // the M2 fix and takes no token.
   // Null while the widget is unconfigured or unsolved — the server
   // decides (fail-open while TURNSTILE_SECRET_KEY is unset, hard
   // 400 once it is set). M-03: the widget ref resets the challenge
@@ -138,6 +140,10 @@ export default function LoginScreen() {
       let { data, error } = await supabase.auth.signInWithPassword({
         email: authEmail,
         password,
+        // Supabase CAPTCHA protection is ON: the password request is
+        // rejected with captcha_failed unless the solved Turnstile
+        // token rides along (the widget alone does not supply it).
+        options: { captchaToken: turnstileToken ?? undefined },
       });
       if (error) {
         if (/email not confirmed/i.test(error.message)) {
@@ -182,6 +188,9 @@ export default function LoginScreen() {
             }
           }
         }
+        // A spent/expired token fails as captcha_failed — reset the
+        // widget so the next attempt gets a fresh challenge.
+        if (error && /captcha/i.test(error.message)) turnstileRef.current?.reset();
         if (error) {
           showAppDialog('Login Failed', friendlyAuthError(error));
           return;

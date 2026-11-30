@@ -454,6 +454,11 @@ What changed, by control:
   Supabase Auth directly. Enabled in the Supabase dashboard and live-verified
   2026-11-30 — a direct sign-up under the derived phone-email domain now
   returns 400.
+- **Password sign-in sends the Turnstile token** — Supabase CAPTCHA protection
+  is on, so `signInWithPassword` passes `options.captchaToken` (login screen
+  and the post-signup sign-in); without it Supabase rejects the request with
+  `captcha_failed` before the password is checked. A captcha failure now
+  shows "Please complete the human verification above, then try again."
 - **SOS can only reach stored contacts** — `/alert`, `/battery-alert` and
   journey escalation accept only numbers from the user's server-stored
   emergency contacts; anything else is dropped, the SOS still fires. SOS

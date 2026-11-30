@@ -421,6 +421,10 @@ export default function RegisterScreen() {
       const res = await supabase.auth.signInWithPassword({
         email: authEmail,
         password,
+        // Supabase CAPTCHA protection is ON: the password request is
+        // rejected with captcha_failed unless the solved Turnstile
+        // token rides along.
+        options: { captchaToken: turnstileToken ?? undefined },
       });
       if (res.error || !res.data.session || !res.data.user) {
         showAppDialog(
