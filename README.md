@@ -618,7 +618,13 @@ This section is deliberately honest — a safety app must not oversell itself.
   it never blanks the map. The page's logic lives in external
   `mobile-app/public/safe-map.js` (no inline script — the app CSP
   `script-src 'self'` blocks inline scripts, which used to leave the map
-  stuck on its loading spinner).
+  stuck on its loading spinner). The CARTO vector tiles come from
+  `tiles.basemaps.cartocdn.com`, so that host is in the CSP `connect-src` /
+  `img-src` in all three rules — without it the basemap stays black. On web
+  the parent (`app/(tabs)/map.web.tsx`) fetches `/safe-places/predict`
+  itself when its cache is empty and rides the places in `?places=`, because
+  the sandboxed iframe's opaque origin cannot pass the backend CORS
+  allowlist.
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.

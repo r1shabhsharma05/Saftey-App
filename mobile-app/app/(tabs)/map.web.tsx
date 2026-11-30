@@ -17,6 +17,7 @@ import * as Location from 'expo-location';
 import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { Theme } from '@/constants/theme';
+import { getBackendUrl } from '@/utils/backendUrl';
 
 const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map.html';
 const MAX_URL_PLACES = 50;
@@ -79,6 +80,56 @@ export default function SafeMapScreen() {
         // Permission denied or unavailable — map falls back to default center.
       }
 
+      // Empty cache: fetch the places ourselves and ride them in the URL.
+      // The iframed page cannot do this fetch — its sandboxed opaque
+      // origin fails the backend CORS allowlist, so a first-run web map
+      // used to show "Safe places unavailable". The parent runs on the
+      // real origin, so the same call succeeds here.
+      if (places.length === 0) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15000);
+          const res = await fetch(
+            `${getBackendUrl()}/safe-places/predict?lat=${lat}&lng=${lng}`,
+            { signal: controller.signal }
+          );
+          clearTimeout(timer);
+          if (res.ok) {
+            const data: unknown = await res.json();
+            const list = (data as { places?: unknown })?.places;
+            if (Array.isArray(list)) {
+              places = list
+                .filter(
+                  (p) =>
+                    p &&
+                    typeof (p as { lat?: unknown }).lat === 'number' &&
+                    typeof (p as { lng?: unknown }).lng === 'number'
+                )
+                .slice(0, MAX_URL_PLACES)
+                .map((p) => {
+                  const q = p as {
+                    id?: string | number;
+                    lat: number;
+                    lng: number;
+                    name?: unknown;
+                    category?: unknown;
+                  };
+                  return {
+                    id: q.id ?? `${q.lat},${q.lng}`,
+                    lat: q.lat,
+                    lng: q.lng,
+                    name: typeof q.name === 'string' ? q.name : undefined,
+                    category: typeof q.category === 'string' ? q.category : undefined,
+                  };
+                });
+            }
+          }
+        } catch {
+          // Predict unavailable — the URL carries lat/lng only and the
+          // map page shows its honest "unavailable" status.
+        }
+      }
+
       if (cancelled) return;
       const params = `lat=${lat}&lng=${lng}`;
       setMapUrl(
@@ -109,10 +160,11 @@ export default function SafeMapScreen() {
     // the frame drop its own sandbox), no forms/popups/top-navigation.
     // Trade-off, verified by reading the page: its localStorage and
     // geolocation calls degrade gracefully (try/catch, denial path),
-    // and the ?places= fast path needs no fetch; a first-run web map
-    // with an empty cache relies on the page's backend self-fetch,
-    // which a sandboxed frame's opaque origin may fail at the backend
-    // CORS allowlist — it then shows its honest "unavailable" status.
+    // and the ?places= fast path needs no fetch — the parent fetches
+    // places itself when the cache is empty (above), because a
+    // sandboxed frame's opaque origin fails the backend CORS
+    // allowlist. The page's own self-fetch is only a last resort and
+    // still shows its honest "unavailable" status in the frame.
     iframe.setAttribute('sandbox', 'allow-scripts');
     iframe.style.width = '100%';
     iframe.style.height = '100%';
