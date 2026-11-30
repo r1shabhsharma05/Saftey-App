@@ -632,7 +632,14 @@ This section is deliberately honest — a safety app must not oversell itself.
   attribution showed while the basemap stayed black). CARTO's raster tiles
   return an "API KEY REQUIRED" error tile with no key, so the embedded view
   uses Esri World Dark Gray Base (`server.arcgisonline.com`, keyless, in the
-  CSP `img-src` / `connect-src` in all three rules). The web tab container
+  CSP `img-src` / `connect-src` in all three rules). **Deploy lag (30 Nov):**
+  Vercel's GitHub App webhook can lag badly — one push took ~15 min to
+  start deploying, another 25+ min and counting — and the
+  "manual-redeploy" Deploy Hook (Settings → Git) did NOT create a
+  deployment when triggered twice, so don't rely on it. After a push,
+  confirm the deployment exists in the Vercel dashboard and the live
+  bundle carries a unique string from the change before retesting.
+  The web tab container
   also carries 120px bottom padding so the tab bar never covers the bottom
   card. On web
   the parent (`app/(tabs)/map.web.tsx`) fetches `/safe-places/predict`
