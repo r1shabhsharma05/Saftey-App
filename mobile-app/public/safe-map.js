@@ -221,7 +221,10 @@
     // origin — so vector tiles never parse and the basemap stays black
     // (the style JSON still loads, which is why attribution shows).
     // Raster tiles load as plain images and decode on the main thread,
-    // so the embedded view uses CARTO's raster dark_all tiles; the
+    // so the embedded view uses a raster basemap. CARTO's raster tiles
+    // now return an "API KEY REQUIRED" error tile with no key (verified
+    // 30 Nov 21:53), so the embedded view uses Esri's World Dark Gray
+    // Base instead — keyless, dark theme, real tiles verified. The
     // top-level view (direct page / native WebView) keeps the vector
     // style. deck.gl columns/route/dot are unaffected either way.
     var embedded = window.self !== window.top;
@@ -229,8 +232,8 @@
       container: 'map',
       style: embedded ? {
         version: 8,
-        sources: { carto: { type: 'raster', tiles: ['https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png'], tileSize: 256, attribution: '© OpenStreetMap contributors © CARTO' } },
-        layers: [{ id: 'carto', type: 'raster', source: 'carto' }]
+        sources: { esri: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], tileSize: 256, attribution: 'Esri, HERE, Garmin, © OpenStreetMap contributors' } },
+        layers: [{ id: 'esri', type: 'raster', source: 'esri' }]
       } : 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
       center: [userLng, userLat],
       zoom: 15,
