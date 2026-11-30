@@ -625,7 +625,13 @@ This section is deliberately honest — a safety app must not oversell itself.
   `script-src 'self'` blocks inline scripts, which used to leave the map
   stuck on its loading spinner). The CARTO vector tiles come from
   `tiles.basemaps.cartocdn.com`, so that host is in the CSP `connect-src` /
-  `img-src` in all three rules — without it the basemap stays black. On web
+  `img-src` in all three rules — without it the basemap stays black. Inside the
+  app's sandboxed MAP-tab iframe the page uses CARTO raster tiles instead:
+  Chrome blocks MapLibre's Blob-URL tile worker from an opaque origin, so
+  vector tiles never parse there (the style JSON still loads — that is why
+  attribution showed while the basemap stayed black). The web tab container
+  also carries 120px bottom padding so the tab bar never covers the bottom
+  card. On web
   the parent (`app/(tabs)/map.web.tsx`) fetches `/safe-places/predict`
   itself when its cache is empty and rides the places in `?places=`, because
   the sandboxed iframe's opaque origin cannot pass the backend CORS

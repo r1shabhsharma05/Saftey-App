@@ -216,9 +216,22 @@
     var input = readInput();
     var userLat = input.lat, userLng = input.lng;
 
+    // Sandboxed iframe (the app's MAP tab) cannot start MapLibre's
+    // Blob-URL tile worker — Chrome blocks workers from an opaque
+    // origin — so vector tiles never parse and the basemap stays black
+    // (the style JSON still loads, which is why attribution shows).
+    // Raster tiles load as plain images and decode on the main thread,
+    // so the embedded view uses CARTO's raster dark_all tiles; the
+    // top-level view (direct page / native WebView) keeps the vector
+    // style. deck.gl columns/route/dot are unaffected either way.
+    var embedded = window.self !== window.top;
     var map = new maplibregl.Map({
       container: 'map',
-      style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      style: embedded ? {
+        version: 8,
+        sources: { carto: { type: 'raster', tiles: ['https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png'], tileSize: 256, attribution: '© OpenStreetMap contributors © CARTO' } },
+        layers: [{ id: 'carto', type: 'raster', source: 'carto' }]
+      } : 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
       center: [userLng, userLat],
       zoom: 15,
       pitch: 60,
