@@ -4,29 +4,32 @@
 // plan §6 D17).
 //
 // Guard matrix (explicit, in one place): every mutating route is
-// API-key gated + tracking-limited. Creating a journey does NOT fan
-// out to contacts — the response carries a share link and the
+// JWT-gated (requireUser) + rate-limited. Creating a journey does
+// NOT fan out to contacts — the response carries a share link and the
 // traveller sends it (native share sheet) — but it DOES accept the
 // traveller's emergency contacts (phones only, capped at 10) and
-// schedules the overdue-escalate timer job with them in its body:
-// the server stores no contact list for other purposes, and the
-// contacts never appear in any read shape (toPublic/toView exclude
-// them). The contacts-side view page is token-gated, mirroring D9's
-// alert page: contacts have no app and no key, and the token is
-// minted at create time and travels inside the share link only.
-// POST /journey-escalate is the QStash callback: HMAC-token auth,
-// no JWT (QStash cannot carry one) — same pattern as D10's
-// POST /escalate.
+// schedules the overdue-escalate timer job: the contacts ARE
+// mirrored to Supabase with the journey (services/journeyStore.js
+// toRow — D12), because the QStash callback may run on another
+// instance with no shared memory, and the callback re-reads them
+// from the record. They never appear in any read shape
+// (toPublic/toView exclude them). The contacts-side view page is
+// token-gated, mirroring D9's alert page: contacts have no app and
+// no key, and the token is minted at create time and travels inside
+// the share link only. POST /journey-escalate is the QStash
+// callback: HMAC-token auth + Upstash-Signature (M-08), no JWT
+// (QStash cannot carry one) — same pattern as D10's POST /escalate.
 const express = require("express");
 const { requireUser, owns } = require("../middleware/requireUser");
-const { trackingLimiter } = require("../middleware/rateLimit");
+const { callbackLimiter, trackingLimiter } = require("../middleware/rateLimit");
 const {
   isValidLatitude,
   isValidLongitude,
   toNumber,
   sanitizeText,
 } = require("../lib/validate");
-const { publicBaseUrl } = require("../services/delivery");
+const { publicBaseUrl, filterStoredContacts } = require("../services/delivery");
+const { verifyQstashSignature } = require("../services/qstash");
 const { normalizePhone } = require("../services/sms");
 const {
   createJourney,
@@ -123,7 +126,13 @@ router.post("/journeys", trackingLimiter, requireUser, async (req, res) => {
   // body (phones normalized, garbage dropped, capped at 10). They
   // are stored on the record for the timer callback and NEVER leave
   // in a read shape.
-  const contacts = normalizeJourneyContacts(req.body.contacts);
+  // N-02: only SERVER-STORED emergency contacts — a body-supplied
+  // number that is not in the emergency_contacts table is dropped
+  // silently (a journey create fans out nothing, so no strike —
+  // the drop is recorded in the audit meta below).
+  let contacts = normalizeJourneyContacts(req.body.contacts);
+  const stored = await filterStoredContacts(req.user.id, contacts);
+  contacts = stored.contacts;
   // D18: the OSRM walking polyline the app fetched for the map
   // ([{lat,lng}] — the app converts from GeoJSON [lng,lat]). A
   // non-array route is a client bug, answered 400; bad points inside
@@ -160,9 +169,9 @@ router.post("/journeys", trackingLimiter, requireUser, async (req, res) => {
     return res.status(503).json({ success: false, error: "Journey store is full of live trips — please try again shortly" });
   }
   audit("journey.created", {
-    actorKey: req.header("x-api-key"),
+    userId: req.user.id,
     ip: req.ip,
-    meta: { journeyId: journey.id },
+    meta: { journeyId: journey.id, contacts: contacts.length, droppedNonStored: stored.dropped },
   });
   // D29 ML v1: anonymised feature row for this journey (plan F7).
   // Fire-and-forget; route shape enters only as a point COUNT, never
@@ -178,9 +187,10 @@ router.post("/journeys", trackingLimiter, requireUser, async (req, res) => {
     },
   });
   // D17: the overdue timer — one QStash job, firing at ETA + 5 min
-  // grace. The job body carries the contacts; the callback re-checks
-  // the trip is still active + overdue + unanswered before sending
-  // anything. queued:false is surfaced in the response, never hidden
+  // grace. The job body carries only ids (L-07); the callback
+  // re-reads the contacts from the stored journey record and
+  // re-checks the trip is still active + overdue + unanswered
+  // before sending anything. queued:false is surfaced in the
   // (QStash unconfigured in Vercel is the known state until Rishabh
   // sets the vars — detection + the in-app prompt still work).
   const overdueDelaySeconds = Math.max(
@@ -270,7 +280,7 @@ router.post("/journey/:id/location", trackingLimiter, requireUser, async (req, r
     ensureWatchFields(journey).escalation.scheduled.push(checkinJob);
     journeyStore.save(journey);
     audit("journey.checkin_asked", {
-      actorKey: req.header("x-api-key"),
+      userId: req.user.id,
       ip: req.ip,
       meta: { journeyId: journey.id, reason: watch.reason },
     });
@@ -301,7 +311,7 @@ router.post("/journey/:id/arrived", trackingLimiter, requireUser, async (req, re
     return res.status(409).json({ success: false, error: "Journey is not active" });
   }
   journeyStore.save(journey);
-  audit("journey.arrived", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { journeyId: journey.id } });
+  audit("journey.arrived", { userId: req.user.id, ip: req.ip, meta: { journeyId: journey.id } });
   res.json({ success: true, journey: toJourneyPublic(journey) });
 });
 
@@ -324,7 +334,7 @@ router.post("/journey/:id/cancel", trackingLimiter, requireUser, async (req, res
     return res.status(409).json({ success: false, error: "Journey is not active" });
   }
   journeyStore.save(journey);
-  audit("journey.cancelled", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { journeyId: journey.id } });
+  audit("journey.cancelled", { userId: req.user.id, ip: req.ip, meta: { journeyId: journey.id } });
   res.json({ success: true, journey: toJourneyPublic(journey) });
 });
 
@@ -359,7 +369,7 @@ router.post("/journey/:id/checkin", trackingLimiter, requireUser, async (req, re
     journey.lastOkAt = now;
     journey.lastOkReason = reason;
     journeyStore.save(journey);
-    audit("journey.checkin_ok", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { journeyId: journey.id, reason } });
+    audit("journey.checkin_ok", { userId: req.user.id, ip: req.ip, meta: { journeyId: journey.id, reason } });
     return res.json({ success: true, journey: toJourneyPublic(journey) });
   }
   // "I need help": fan out immediately, on the same path the timer
@@ -370,7 +380,7 @@ router.post("/journey/:id/checkin", trackingLimiter, requireUser, async (req, re
   const record = { kind: "checkin-answer", key: `answer:${reason}:${now}`, at: now, reason, sent: run.sent, failed: run.failed };
   journey.escalation.runs.push(record);
   journeyStore.save(journey);
-  audit("journey.checkin_help", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { journeyId: journey.id, reason, sent: run.sent, failed: run.failed } });
+  audit("journey.checkin_help", { userId: req.user.id, ip: req.ip, meta: { journeyId: journey.id, reason, sent: run.sent, failed: run.failed } });
   res.json({ success: true, journey: toJourneyPublic(journey), escalation: { sent: run.sent, failed: run.failed } });
 });
 
@@ -378,34 +388,32 @@ router.post("/journey/:id/checkin", trackingLimiter, requireUser, async (req, re
 // (overdue-escalate) or askedAt + 5 min (checkin-escalate).
 //
 // Auth is the HMAC token over (journeyId, kind) keyed by API_SECRET
-// (services/journeyEscalation.js), the same pattern as /escalate:
-// QStash cannot carry a user JWT. The message is built
-// from the journey RECORD, never from the job body — a forged
-// body cannot rewrite what contacts are told; the body only carries
-// the contacts as a cross-instance fallback (the L5-twin lesson).
-// Idempotent per job: a QStash redelivery of a run that already ran
-// — or is still running (reservation, M6 pattern) — returns
-// ignored:true instead of re-firing. The callback stands down when
-// the trip arrived, went back on route, or the traveller answered OK.
-router.post("/journey-escalate", trackingLimiter, async (req, res) => {
+// (services/journeyEscalation.js) AND the Upstash-Signature JWT
+// (M-08 — services/qstash.js; skipped with a loud warning only
+// while the signing keys are unconfigured, PARTIAL until the owner
+// sets them), the same pattern as /escalate: QStash cannot carry a
+// user JWT. The message is built from the journey RECORD, never
+// from the job body — a forged body cannot rewrite what contacts
+// are told; the body carries NO contacts anymore (L-07/M-08) and
+// the callback re-reads them from the stored record, failing
+// closed (400) when the record has none. Idempotent per job: a
+// QStash redelivery of a run that already ran — or is still running
+// (reservation, M6 pattern) — returns ignored:true instead of
+// re-firing. The callback stands down when the trip arrived, went
+// back on route, or the traveller answered OK.
+router.post("/journey-escalate", callbackLimiter, async (req, res) => {
   const journeyId = typeof req.body.journeyId === "string" ? req.body.journeyId : "";
   const kind = req.body.kind;
   const token = typeof req.body.token === "string" ? req.body.token : "";
   const askedAt = typeof req.body.askedAt === "string" ? req.body.askedAt : null;
-  const jobPhones = req.body.contacts;
-  const contacts = Array.isArray(jobPhones)
-    ? jobPhones.slice(0, 10).map((ph) => (typeof ph === "string" ? ph.slice(0, 20) : ""))
-    : [];
-  const jobTokens = req.body.pushTokens;
-  const pushTokens = Array.isArray(jobTokens)
-    ? jobTokens.slice(0, 10).map((t) => (typeof t === "string" ? t.slice(0, 1024) : ""))
-    : [];
-  if (
-    !journeyId || !JOURNEY_ESCALATION_KINDS.includes(kind) ||
-    (jobPhones !== undefined && !Array.isArray(jobPhones)) ||
-    (jobTokens !== undefined && !Array.isArray(jobTokens))
-  ) {
+  if (!journeyId || !JOURNEY_ESCALATION_KINDS.includes(kind)) {
     return res.status(400).json({ success: false, error: "Invalid journey escalation job" });
+  }
+  // M-08: Upstash-Signature first (see /escalate for the reasoning).
+  const sig = await verifyQstashSignature(req, { path: "/journey-escalate", base: publicBaseUrl() });
+  if (!sig.ok && !sig.skipped) {
+    audit("journey.escalate_denied", { ip: req.ip, meta: { journeyId, kind, reason: sig.reason } });
+    return res.status(401).json({ success: false, error: "Invalid QStash signature" });
   }
   if (!verifyJourneyEscalationToken(journeyId, kind, token)) {
     audit("journey.escalate_denied", { ip: req.ip, meta: { journeyId, kind } });
@@ -431,11 +439,19 @@ router.post("/journey-escalate", trackingLimiter, async (req, res) => {
   const reservation = { kind, key, at: now, reason: decision.reason, state: "in-progress" };
   journey.escalation.runs.push(reservation);
   journeyStore.save(journey);
-  const jobContacts = contacts
-    .map((phone, i) => ({ phone: normalizePhone(phone), pushToken: pushTokens[i] || "" }))
-    .filter((c) => c.phone || c.pushToken);
-  const escContacts =
-    Array.isArray(journey.contacts) && journey.contacts.length > 0 ? journey.contacts : jobContacts;
+  // M-08/L-07, fail-closed: the contacts come ONLY from the stored
+  // record — the job body carries none anymore. A record whose
+  // contacts were never stored (not an array — created before they
+  // were) cannot escalate: 400, not a body-supplied replacement
+  // list. An EMPTY stored list is legitimate, not missing: a
+  // zero-contact journey still escalates via Telegram.
+  const escContacts = Array.isArray(journey.contacts) ? journey.contacts : null;
+  if (!escContacts) {
+    const idx = journey.escalation.runs.indexOf(reservation);
+    if (idx >= 0) journey.escalation.runs.splice(idx, 1);
+    journeyStore.save(journey);
+    return res.status(400).json({ success: false, error: "Invalid journey escalation job" });
+  }
   let run;
   try {
     const out = await runJourneyEscalation({ journey, reason: decision.reason, contacts: escContacts });

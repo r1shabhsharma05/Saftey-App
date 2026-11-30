@@ -16,6 +16,8 @@
 //   values in without changing the matcher.
 // - distance factor is linear: 1 at the victim, 0 at the radius edge.
 //   score = rating × max(0, 1 − distanceKm / radiusKm), 3 decimals.
+//   distanceKm is COARSENED to 0.5 km steps before scoring or
+//   returning (M-05 trilateration — see Privacy below).
 //
 // Locations (storage): Upstash GEO key `guardians:geo` (member =
 // guardian id — never PII in the key) is the shared candidate index,
@@ -28,8 +30,16 @@
 // older than LOCATION_TTL_MS (10 min) is stale and never matches.
 //
 // Privacy: guardian exact coordinates NEVER leave the server —
-// rankCandidates returns distanceKm (rounded to 0.1) + score + public
-// guardian fields only. Audit events carry guardianId only.
+// rankCandidates returns distanceKm + score + public guardian
+// fields only. Audit events carry guardianId only.
+// M-05: distanceKm is COARSENED to 0.5 km steps (0, 0.5, 1.0, …),
+// not 0.1 km. A 0.1 km distance from three chosen query points
+// trilaterates a guardian's live pin; a 0.5 km band does not
+// (residual: a determined querier still learns the guardian is
+// within a ~0.5 km band of the query point — the route-level gate
+// "only relative to the caller's own live pin / active SOS" is the
+// remaining fix, in routes/guardians.js). Score uses the same
+// coarsened distance, so ranking and display never disagree.
 const { isValidLatitude, isValidLongitude } = require("../lib/validate");
 const { redisStatus, geoAdd, geoSearch, geoRem, cacheGet, cacheSet } = require("./redis");
 const guardianStore = require("./guardianStore");
@@ -98,13 +108,18 @@ const rankCandidates = (candidates, { lat, lng, radiusKm, nowMs = Date.now() } =
         ? c.distanceKm
         : haversineKm(searchLat, searchLng, Number(c.lat), Number(c.lng));
     if (distanceKm > radiusKm) continue;
+    // M-05: coarsen to 0.5 km steps BEFORE scoring/returning, so
+    // the 0.1 km precision that enabled trilateration never leaves
+    // this function. A caller-supplied distanceKm is coarsened the
+    // same way — the raw value is never trusted as the output.
+    const coarseKm = Math.round(distanceKm * 2) / 2;
     ranked.push({
       id: g.id,
       name: g.name,
       role: g.role,
       available: true,
-      distanceKm: Math.round(distanceKm * 10) / 10,
-      score: scoreGuardian({ distanceKm, radiusKm }),
+      distanceKm: coarseKm,
+      score: scoreGuardian({ distanceKm: coarseKm, radiusKm }),
     });
   }
   ranked.sort((a, b) => b.score - a.score || a.distanceKm - b.distanceKm);

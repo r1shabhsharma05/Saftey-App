@@ -297,6 +297,7 @@ function DigitBox({
         keyboardType="number-pad"
         textContentType="oneTimeCode"
         autoComplete="sms-otp"
+        secureTextEntry
         maxLength={6}
         editable={editable}
         selectTextOnFocus

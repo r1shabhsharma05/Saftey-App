@@ -100,13 +100,17 @@ router.get("/alert/:id/evidence/chunks", trackingLimiter, requireUser, async (re
 
 // 📼 Evidence Vault — SafeLife 2.0 Day 27 (plan §6 D27, §3 F5).
 //
-// GET /alert/:id/evidence/vault — verify every registered chunk:
-// the server downloads each chunk's bytes from the private `evidence`
+// GET /alert/:id/evidence/vault — verify registered chunks: the
+// server downloads each chunk's bytes from the private `evidence`
 // bucket, SHA-256s them, and hash-chains them in vault order. The
 // response carries the per-chunk hashes, the chain, and the root
 // hash; a chunk whose bytes are missing fails the vault (ok:false)
-// instead of being skipped. Same guard matrix as the registry
-// (JWT + owner-only + trackingLimiter).
+// instead of being skipped. M-07 bounds the work: at most 100
+// chunks per call (10 when any size is unknown), a 500 MB ceiling
+// on actual bytes, and a 60 s cache — beyond the cap the vault
+// reports truncated:true with the skipped paths, never silently
+// fewer chunks. Same guard matrix as the registry (JWT + owner-only
+// + trackingLimiter).
 router.get("/alert/:id/evidence/vault", trackingLimiter, requireUser, async (req, res) => {
   const alert = await loadOwnedAlert(req, res);
   if (!alert) return;

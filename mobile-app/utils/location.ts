@@ -124,15 +124,21 @@ export const getFreshFix = async (timeoutMs = FRESH_TIMEOUT_MS): Promise<CachedF
   }
 };
 
-/** Fire-and-forget refine: fresh fix in the background, cached on arrival. */
-export const refineFixInBackground = (): void => {
-  void getFreshFix();
+/** Fire-and-forget refine: fresh fix in the background, cached on arrival.
+ * The optional callback hands the fresh fix to the caller too — the
+ * cache alone never reaches the screen, so a cold start with no
+ * cached fix would sit on 'Loading...' until the watch's first fix
+ * (minutes on web) instead of showing the refine when it lands. */
+export const refineFixInBackground = (onFix?: (fix: CachedFix) => void): void => {
+  void getFreshFix().then((fix) => {
+    if (fix) onFix?.(fix);
+  });
 };
 
 /** Cache-first: instant fix now, fresh fix refining behind it. */
-export const getFastFix = async (): Promise<CachedFix | null> => {
+export const getFastFix = async (onFreshFix?: (fix: CachedFix) => void): Promise<CachedFix | null> => {
   const cached = (await readCachedFix()) ?? (await getLastKnownFix());
-  refineFixInBackground();
+  refineFixInBackground(onFreshFix);
   return cached;
 };
 

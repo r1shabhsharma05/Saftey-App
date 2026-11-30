@@ -1,5 +1,4 @@
 import { supabase } from './supabase';
-import { showAppDialog } from './dialog';
 import type { User } from '@supabase/supabase-js';
 
 export interface ProfileData {
@@ -40,24 +39,29 @@ export function friendlyAuthError(error: any): string {
     return 'Could not create the account. Please try again.';
   }
   if (/password/i.test(msg) && /weak|short|least/i.test(msg)) {
-    return 'Password must be at least 6 characters long.';
+    return 'Password must be at least 8 characters long.';
   }
-  return msg;
+  // L4: anything unmapped falls through to one generic line — the
+  // old code returned the raw message verbatim, so an unmapped
+  // Supabase string could reach the user (and leak internals).
+  console.log('auth error (unmapped):', msg);
+  return 'Something went wrong. Please try again.';
 }
 
 /**
  * Ensure a row exists in `profiles` for the user. Creates it from
  * auth metadata on first login (covers email-verified users whose
- * profile was never written at signup time).
+ * profile was never written at signup time). Returns true when the
+ * row exists (or was created/synced) and false when it could not be
+ * saved — callers surface the failure instead of swallowing it (L6).
  */
-export async function ensureProfile(user: User): Promise<void> {
+export async function ensureProfile(user: User): Promise<boolean> {
   try {
     const { data: existing, error: existingError } = await supabase
       .from('profiles')
-      .select('id')
+      .select('id, email, phone, date_of_birth')
       .eq('id', user.id)
       .maybeSingle();
-    if (existing) return;
     if (existingError) {
       // A failed check (RLS, network) is not "no row" — say so in the
       // log instead of marching into an insert that fails confusingly.
@@ -89,8 +93,34 @@ export async function ensureProfile(user: User): Promise<void> {
       // Google accounts carry no contact_email — they fall back to
       // the auth email, as before.
       email: meta.contact_email || user.email || '',
-      phone: meta.phone || '',
+      // L8: phone is NOT written here. The server is the only writer
+      // of profiles.phone (signup/complete) — a client-written phone
+      // is self-asserted, and the backend trusts the column for
+      // forgot-password / legacy lookups. The row is created without
+      // a phone when none is on record yet; the server fills it at
+      // signup. (M1: same for date_of_birth — only the server
+      // writes it, via signup/complete or /auth/profile/dob. The
+      // old code seeded the "server-owned" DOB column from client
+      // metadata, which laundered a self-attested value into the
+      // gate requireUser reads.)
+      phone: existing?.phone || '',
     };
+    if (existing) {
+      // L5: the row exists but the email may be stale — metadata can
+      // change (email edited at re-registration or on the server).
+      // Sync the email only. Phone stays server-written (L8).
+      if (row.email && row.email !== existing.email) {
+        const { error: updateError } = await supabase
+          .from('profiles')
+          .update({ email: row.email })
+          .eq('id', user.id);
+        if (updateError) {
+          console.log('ensureProfile: update failed (non-fatal):', updateError.message);
+          return false;
+        }
+      }
+      return true;
+    }
     // CSPRNG id (4.2): crypto.getRandomValues, never Math.random —
     // the 8 base-36 chars keep the SL-XXXXXXXX display shape, and a
     // 23505 is only benign when it's our OWN row (a duplicate
@@ -124,22 +154,14 @@ export async function ensureProfile(user: User): Promise<void> {
     }
     if (error) {
       console.log('ensureProfile: insert failed (non-fatal):', error.message);
+      return false;
     }
+    // M1/L8: no DOB or phone write here — only the server writes
+    // those columns (signup/complete, /auth/profile/dob).
+    return true;
   } catch (e: any) {
     // Non-fatal: the app works without the profile row; never block login.
     console.log('ensureProfile: skipped:', e?.message);
-  }
-}
-
-/** Resend the signup confirmation email. */
-export async function resendConfirmation(email: string): Promise<void> {
-  const { error } = await supabase.auth.resend({ type: 'signup', email });
-  if (error) {
-    showAppDialog('Resend Failed', friendlyAuthError(error));
-  } else {
-    showAppDialog(
-      'Email Sent',
-      'A fresh confirmation link is on its way. Check your inbox (and spam).'
-    );
+    return false;
   }
 }

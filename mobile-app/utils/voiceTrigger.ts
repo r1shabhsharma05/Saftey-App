@@ -12,8 +12,9 @@
 // - The arm expires after VOICE_TRIGGER_WINDOW_MS; a lone "help"
 //   from a minute ago cannot combine with a new one.
 // - After firing, a cooldown blocks a second SOS from the same
-//   outburst (the 10-second cancel window + D23 strikes are the
-//   backstop for anything that still slips through).
+//   outburst (the 10-second cancel window — implemented in
+//   app/(tabs)/index.tsx armTrigger, not here — + D23 strikes are
+//   the backstop for anything that still slips through).
 //
 // D28: the live listener now ships (utils/voiceListener.ts,
 // expo-speech-recognition + config plugin). It still only *runs*

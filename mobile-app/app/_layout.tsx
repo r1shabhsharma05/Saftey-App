@@ -1,8 +1,9 @@
 import { DarkTheme, DefaultTheme, ThemeProvider } from '@react-navigation/native';
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useState } from 'react';
-import { AppState } from 'react-native';
+import { useEffect, useState, Component } from 'react';
+import type { ReactNode } from 'react';
+import { AppState, View, Text, Pressable, StyleSheet } from 'react-native';
 import { supabase } from '../utils/supabase';
 import { authenticateForUnlock, backgroundedForMs, getBiometricCapability, isBiometricLockEnabled, noteBackgrounded, recentlyUnlocked } from '../utils/biometricLock';
 import BiometricLockScreen from '../components/BiometricLockScreen';
@@ -32,7 +33,7 @@ import { checkForceUpdate } from '../utils/forceUpdate';
 import ForceUpdateScreen from '../components/ForceUpdateScreen';
 import { validateDateOfBirth } from '../utils/dob';
 import { getBackendUrl } from '../utils/backendUrl';
-import { isDobBackfillInProgress } from '../utils/dobGate';
+import { isDobBackfillInProgress, readDobBackfillIntent } from '../utils/dobGate';
 
 // Keep the splash screen visible while we fetch resources
 SplashScreen.preventAutoHideAsync();
@@ -52,6 +53,51 @@ const CustomDarkTheme = {
 export const unstable_settings = {
   anchor: '(tabs)',
 };
+
+// E1: a render throw during client-side navigation used to leave a
+// permanent blank white screen (login↔register) with no recovery.
+// The boundary catches it, shows an honest error screen with a
+// retry, and logs the error for diagnosis — it never hides the
+// error, it only stops the app wedging on white.
+class RootErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: { componentStack?: string }): void {
+    console.error('Root error boundary caught a render error:', error, info);
+  }
+
+  render(): ReactNode {
+    if (this.state.error) {
+      return (
+        <View style={boundaryStyles.root}>
+          <Text style={boundaryStyles.title}>Something went wrong</Text>
+          <Text style={boundaryStyles.message}>
+            This screen could not be shown ({this.state.error.message}).
+          </Text>
+          <Pressable
+            style={boundaryStyles.retry}
+            onPress={() => this.setState({ error: null })}
+          >
+            <Text style={boundaryStyles.retryText}>Try again</Text>
+          </Pressable>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const boundaryStyles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: '#000', alignItems: 'center', justifyContent: 'center', padding: 24 },
+  title: { color: '#fff', fontSize: 20, fontFamily: 'SpaceGrotesk_600SemiBold', textAlign: 'center' },
+  message: { color: '#a1a1aa', fontSize: 14, textAlign: 'center', marginTop: 10, lineHeight: 20 },
+  retry: { marginTop: 24, backgroundColor: '#fff', borderRadius: 999, paddingHorizontal: 24, paddingVertical: 12 },
+  retryText: { color: '#000', fontSize: 14, fontFamily: 'Manrope_700Bold' },
+});
 
 export default function RootLayout() {
   const colorScheme = useColorScheme();
@@ -246,6 +292,17 @@ export default function RootLayout() {
         // effect with the fresh JWT; if the backfill fails,
         // login.tsx signs out itself, fail-closed.
         if (isDobBackfillInProgress()) return;
+        // L7: a backfill intent survived the web OAuth redirect
+        // (typed DOB persisted in sessionStorage) — the user is
+        // mid-backfill, not an under-gated account. Do NOT sign out:
+        // send them to /login, where the screen reads the persisted
+        // intent and shows the DOB prompt instead of a silent
+        // sign-out loop. The intent expires in 10 minutes; after
+        // that this branch signs out as before.
+        if (readDobBackfillIntent()) {
+          if (segments[0] !== 'login') router.replace('/login');
+          return;
+        }
         // Fail closed: drop the session so no route can carry an
         // under-gated account into the tabs, and send the user to
         // the DOB prompt on /login (same field + POST /auth/profile/dob
@@ -275,22 +332,24 @@ export default function RootLayout() {
 
   return (
     <ThemeProvider value={colorScheme === 'dark' ? CustomDarkTheme : DefaultTheme}>
-      {locked ? (
-        <BiometricLockScreen onUnlocked={() => setLocked(false)} />
-      ) : (
-        <Stack screenOptions={{ headerShown: false }}>
-          <Stack.Screen name="onboarding" />
-          <Stack.Screen name="login" />
-          <Stack.Screen name="register" />
-          <Stack.Screen name="reset-password" />
-          <Stack.Screen name="(tabs)" />
-        </Stack>
-      )}
-      <StatusBar style="auto" />
-      <AppDialogHost />
-      {updateRequired ? (
-        <ForceUpdateScreen minSupportedVersion={minVersion} latestVersion={latestVersion} />
-      ) : null}
+      <RootErrorBoundary>
+        {locked ? (
+          <BiometricLockScreen onUnlocked={() => setLocked(false)} />
+        ) : (
+          <Stack screenOptions={{ headerShown: false }}>
+            <Stack.Screen name="onboarding" />
+            <Stack.Screen name="login" />
+            <Stack.Screen name="register" />
+            <Stack.Screen name="reset-password" />
+            <Stack.Screen name="(tabs)" />
+          </Stack>
+        )}
+        <StatusBar style="auto" />
+        <AppDialogHost />
+        {updateRequired ? (
+          <ForceUpdateScreen minSupportedVersion={minVersion} latestVersion={latestVersion} />
+        ) : null}
+      </RootErrorBoundary>
     </ThemeProvider>
   );
 }

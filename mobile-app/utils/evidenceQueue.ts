@@ -32,12 +32,45 @@ import {
   evidenceStoragePath,
   nextChunkIndex,
   pendingChunks,
+  pruneEvidenceQueue,
   type EvidenceChunk,
   type EvidenceKind,
 } from './evidenceChunks';
 
 const QUEUE_KEY = 'pendingEvidenceChunks';
 const counterKey = (alertId: string, kind: EvidenceKind) => `evidenceCounter:${alertId}:${kind}`;
+
+// L-14: a chunk whose bytes have landed (or can never land) must
+// not keep its local segment file on disk forever. expo-file-system
+// ships with Expo (transitive via `expo`, SDK 58) but is not a
+// declared dependency of this app, so it is loaded lazily and a
+// missing module degrades to leaving the file — never a crash in
+// the SOS path. Only cache-directory segment files are ever passed
+// here (recorder output), never user files.
+type FileSystemModule = {
+  deleteAsync: (uri: string, options?: { idempotent?: boolean }) => Promise<void>;
+};
+
+function loadFileSystem(): FileSystemModule | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('expo-file-system') as FileSystemModule;
+  } catch {
+    return null;
+  }
+}
+
+const deleteLocalSegment = async (uri: string): Promise<void> => {
+  try {
+    await loadFileSystem()?.deleteAsync(uri, { idempotent: true });
+  } catch {
+    /* best-effort: a leftover segment is disk waste, not data loss */
+  }
+};
+
+const deleteSegments = async (chunks: EvidenceChunk[]): Promise<void> => {
+  for (const chunk of chunks) await deleteLocalSegment(chunk.uri);
+};
 
 const loadQueue = async (): Promise<EvidenceChunk[]> => {
   try {
@@ -80,7 +113,12 @@ export async function enqueueEvidenceChunk(
     };
     await secureSetItem(counterKey(alertId, kind), String(index + 1)).catch(() => {});
     queue.push(chunk);
-    await saveQueue(queue);
+    // L-14: cap the queue (50, oldest first) — a dropped chunk's
+    // local segment goes with it, or the cap would bound the queue
+    // while the disk kept growing underneath it.
+    const { kept, dropped } = pruneEvidenceQueue(queue, Date.now());
+    if (dropped.length > 0) await deleteSegments(dropped);
+    await saveQueue(kept);
     return chunk;
   } catch {
     return null;
@@ -100,8 +138,13 @@ export async function flushEvidenceQueue(
   if (flushInFlight) return { uploaded: 0, failed: 0, pending: 0 };
   flushInFlight = true;
   try {
-    const queue = await loadQueue();
+    const loaded = await loadQueue();
     const now = Date.now();
+    // L-14: drop stale (24 h) / over-cap chunks before uploading —
+    // retrying dead evidence burns the radio and the queue slot.
+    const { kept, dropped } = pruneEvidenceQueue(loaded, now);
+    if (dropped.length > 0) await deleteSegments(dropped);
+    const queue = kept;
     const due = pendingChunks(queue, now);
     let uploaded = 0;
     let failed = 0;
@@ -116,9 +159,11 @@ export async function flushEvidenceQueue(
         const arrayBuffer = await (await fetch(chunk.uri)).arrayBuffer();
         const bytes = new Uint8Array(arrayBuffer);
         // Oversize is not retryable — drop it rather than looping
-        // on a segment that can never land.
+        // on a segment that can never land; its local file goes
+        // with it (L-14).
         if (bytes.byteLength === 0 || bytes.byteLength > EVIDENCE_MAX_CHUNK_BYTES) {
           remaining.splice(remaining.indexOf(chunk), 1);
+          await deleteLocalSegment(chunk.uri);
           failed += 1;
           continue;
         }
@@ -149,6 +194,9 @@ export async function flushEvidenceQueue(
           continue;
         }
         remaining.splice(remaining.indexOf(chunk), 1);
+        // L-14: the bytes are in the cloud and registered — the
+        // local segment file is deleted now, not left on disk.
+        await deleteLocalSegment(chunk.uri);
         uploaded += 1;
       } catch {
         fail();

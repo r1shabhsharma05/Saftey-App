@@ -151,7 +151,7 @@ test("POST /alert notifies a nearby guardian (honest SMS failure) and records th
   const [response] = res.body.alert.guardians.responses;
   assert.equal(response.guardianId, guardianId);
   assert.equal(response.state, "notified");
-  assert.equal(response.distanceKm, 0.1);
+  assert.equal(response.distanceKm, 0, "M-05: ~0.15 km coarsens to 0");
   assert.ok(response.score > 0);
 });
 

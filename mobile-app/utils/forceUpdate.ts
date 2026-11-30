@@ -1,12 +1,24 @@
 // Force-update gate (H18): on launch the app asks the backend
 // GET /version for { minSupportedVersion, latestVersion } and
 // blocks with a full-screen notice (no bypass) when the running
-// build is below minSupportedVersion. Fail-open: a version check
-// that never reaches the server (offline, timeout, malformed
-// answer) does NOT block the app — only a positive "you are below
-// min" from the server blocks. The current version comes from
-// app.json via expo-constants (no new dependency).
+// build is below minSupportedVersion. The current version comes
+// from app.json via expo-constants (no new dependency).
+//
+// Fail-closed once a minimum was ever seen (M-13): the last-known
+// min version is cached in AsyncStorage on every successful check.
+// A later check that cannot reach the server fails CLOSED when a
+// cached min exists and this build is below it — an old build with
+// a known-vulnerable SOS/auth flow must not keep running just
+// because /version is unreachable (offline use, or a network
+// position blocking that one endpoint while /alert still works).
+// With no cached min (never checked successfully) the check still
+// fails open: a brand-new install offline must not be bricked by
+// a minimum it never learned. The cached min refreshes on every
+// successful check, so a server-side lowering takes effect as soon
+// as the phone is online again.
 import Constants from 'expo-constants';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { AppState } from 'react-native';
 
 export const PLAY_STORE_URL =
   // H18: SafeLife is NOT on the Play Store — it ships as an APK from
@@ -14,6 +26,8 @@ export const PLAY_STORE_URL =
   // users tapping Update landed on a listing that does not exist.
   // Point the force-update button at the real download instead.
   'https://github.com/r1shabhsharma05/Saftey-App/releases/latest';
+
+const LAST_MIN_VERSION_KEY = 'lastKnownMinVersion';
 
 export function getAppVersion(): string {
   return Constants.expoConfig?.version ?? '0.0.0';
@@ -43,12 +57,24 @@ export function compareSemver(a: string, b: string): number {
 }
 
 export interface VersionCheckResult {
-  /** True only when the server positively answered and this build
-   * is below minSupportedVersion. False covers "up to date" AND
-   * "check failed" (fail-open — see header note). */
+  /** True when this build is below minSupportedVersion — either
+   * from a live server answer or from the cached min when the
+   * live check failed (fail-closed, see header note). False covers
+   * "up to date" AND "check failed with no cached min". */
   updateRequired: boolean;
   minSupportedVersion?: string;
   latestVersion?: string;
+  /** True when the verdict came from the cached min, not the server. */
+  fromCache?: boolean;
+}
+
+async function readCachedMinVersion(): Promise<string | null> {
+  try {
+    const stored = await AsyncStorage.getItem(LAST_MIN_VERSION_KEY);
+    return stored && /^(\d+(?:\.\d+)*)/.test(stored.trim()) ? stored.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
 /** GET {backendUrl}/version (public, 10 s timeout). Never throws. */
@@ -58,12 +84,14 @@ export async function checkForceUpdate(backendUrl: string): Promise<VersionCheck
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
     const response = await fetch(`${backendUrl}/version`, { signal: controller.signal });
-    if (!response.ok) return { updateRequired: false };
+    if (!response.ok) return cachedVerdict(current);
     const data = (await response.json().catch(() => null)) as {
       minSupportedVersion?: unknown;
       latestVersion?: unknown;
     } | null;
-    if (!data || typeof data.minSupportedVersion !== 'string') return { updateRequired: false };
+    if (!data || typeof data.minSupportedVersion !== 'string') return cachedVerdict(current);
+    // A good answer refreshes the cached min for later offline checks.
+    AsyncStorage.setItem(LAST_MIN_VERSION_KEY, data.minSupportedVersion).catch(() => {});
     const updateRequired = compareSemver(current, data.minSupportedVersion) < 0;
     return {
       updateRequired,
@@ -72,8 +100,47 @@ export async function checkForceUpdate(backendUrl: string): Promise<VersionCheck
         typeof data.latestVersion === 'string' ? data.latestVersion : undefined,
     };
   } catch {
-    return { updateRequired: false };
+    return cachedVerdict(current);
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// The check failed: block only if a cached min exists and this
+// build is below it; otherwise fail open (never learned a min).
+async function cachedVerdict(current: string): Promise<VersionCheckResult> {
+  const cached = await readCachedMinVersion();
+  if (!cached) return { updateRequired: false };
+  return {
+    updateRequired: compareSemver(current, cached) < 0,
+    minSupportedVersion: cached,
+    fromCache: true,
+  };
+}
+
+/** Re-check the gate whenever the app returns to the foreground
+ * (M-13 — the launch-only check let a stale build run all day).
+ * Runs once on start too, so a caller that mounts after launch
+ * still gets a fresh verdict. Returns an unsubscribe function. */
+export function startForceUpdateWatcher(
+  backendUrl: string,
+  onUpdateRequired: (result: VersionCheckResult) => void
+): () => void {
+  let cancelled = false;
+  const run = async () => {
+    try {
+      const result = await checkForceUpdate(backendUrl);
+      if (!cancelled && result.updateRequired) onUpdateRequired(result);
+    } catch {
+      /* checkForceUpdate never throws; the gate stays as it was */
+    }
+  };
+  void run();
+  const sub = AppState.addEventListener('change', (state) => {
+    if (state === 'active') void run();
+  });
+  return () => {
+    cancelled = true;
+    sub.remove();
+  };
 }

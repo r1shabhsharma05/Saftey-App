@@ -1,5 +1,5 @@
-import React from 'react';
-import { View, Text, StyleSheet, Pressable, Dimensions } from 'react-native';
+import React, { useState } from 'react';
+import { View, Text, StyleSheet, Pressable, ScrollView, Dimensions } from 'react-native';
 import * as Linking from 'expo-linking';
 import { LinearGradient } from 'expo-linear-gradient';
 import { MaterialCommunityIcons, Ionicons } from '@expo/vector-icons';
@@ -9,7 +9,38 @@ import AuthBackground from '../components/auth/Background';
 import { AuthTheme } from '../constants/auth-theme';
 import { PRIVACY_URL, TERMS_URL } from '../constants/legal';
 
-const { width } = Dimensions.get('window');
+const { width, height } = Dimensions.get('window');
+
+// E2: the carousel that did not exist — one static screen, arrow
+// straight to /login. Three slides, copy from existing app text.
+// Headline is data (line1 / accent / line2) so the array can live at
+// module level — styles is declared below this file's component.
+const SLIDES: { kicker: string; line1: string; accent: string; line2: string; meta: string; avatars: boolean }[] = [
+  {
+    kicker: 'STAY PROTECTED',
+    line1: 'Safety in',
+    accent: 'Every',
+    line2: ' Moment',
+    meta: '24/7\nGuardian network',
+    avatars: true,
+  },
+  {
+    kicker: 'ONE-TAP SOS',
+    line1: 'Help in',
+    accent: 'One Tap',
+    line2: '',
+    meta: 'Emergency contacts + nearby\nguardians get your live location',
+    avatars: false,
+  },
+  {
+    kicker: 'SAFE PLACES NEAR YOU',
+    line1: 'Safe places',
+    accent: 'Near You',
+    line2: '',
+    meta: 'Police, hospitals, crowded hubs\n+ a walking route to the nearest',
+    avatars: false,
+  },
+];
 
 /**
  * Onboarding — Floxly reference screen 1, adapted for SafeLife AI:
@@ -17,10 +48,20 @@ const { width } = Dimensions.get('window');
  */
 export default function OnboardingScreen() {
   const router = useRouter();
+  const [slide, setSlide] = useState(0);
   const goLogin = () => router.replace('/login');
+  // Arrow advances the carousel; on the last slide it goes to /login.
+  const goNext = () => {
+    if (slide < SLIDES.length - 1) setSlide(slide + 1);
+    else goLogin();
+  };
 
   return (
     <AuthBackground>
+      <ScrollView
+        contentContainerStyle={styles.scroll}
+        showsVerticalScrollIndicator={false}
+      >
       <View style={styles.root}>
         {/* Top-left brand */}
         <Animated.View entering={FadeIn.duration(500)} style={styles.brandRow}>
@@ -50,34 +91,52 @@ export default function OnboardingScreen() {
           <View style={[styles.orbitDot, styles.orbit3]} />
         </Animated.View>
 
-        {/* Copy */}
-        <Animated.View entering={FadeInUp.delay(150).duration(500)} style={styles.copy}>
-          <Text style={styles.kicker}>STAY PROTECTED</Text>
+        {/* Copy — carousel slide (E2). key re-triggers the enter animation per slide. */}
+        <Animated.View key={slide} entering={FadeInUp.delay(150).duration(500)} style={styles.copy}>
+          <Text style={styles.kicker}>{SLIDES[slide].kicker}</Text>
           <Text style={styles.headline}>
-            Safety in{'\n'}<Text style={styles.headlineAccent}>Every</Text> Moment
+            {SLIDES[slide].line1}
+            {'\n'}
+            <Text style={styles.headlineAccent}>{SLIDES[slide].accent}</Text>
+            {SLIDES[slide].line2}
           </Text>
           <View style={styles.metaRow}>
-            <View style={styles.avatarStack}>
-              <View style={[styles.miniAvatar, { backgroundColor: '#4a9eff' }]}>
-                <Ionicons name="person" size={14} color="#fff" />
+            {SLIDES[slide].avatars && (
+              <View style={styles.avatarStack}>
+                <View style={[styles.miniAvatar, { backgroundColor: '#4a9eff' }]}>
+                  <Ionicons name="person" size={14} color="#fff" />
+                </View>
+                <View style={[styles.miniAvatar, { backgroundColor: '#22d3ee', marginLeft: -10 }]}>
+                  <Ionicons name="person" size={14} color="#fff" />
+                </View>
+                <View style={[styles.miniAvatar, { backgroundColor: '#7cc4ff', marginLeft: -10 }]}>
+                  <Ionicons name="person" size={14} color="#fff" />
+                </View>
               </View>
-              <View style={[styles.miniAvatar, { backgroundColor: '#22d3ee', marginLeft: -10 }]}>
-                <Ionicons name="person" size={14} color="#fff" />
-              </View>
-              <View style={[styles.miniAvatar, { backgroundColor: '#7cc4ff', marginLeft: -10 }]}>
-                <Ionicons name="person" size={14} color="#fff" />
-              </View>
-            </View>
-            <Text style={styles.metaText}>24/7{'\n'}Guardian network</Text>
+            )}
+            <Text style={styles.metaText}>{SLIDES[slide].meta}</Text>
           </View>
         </Animated.View>
+
+        {/* Dots — tappable (E2). */}
+        <View style={styles.dots}>
+          {SLIDES.map((_, i) => (
+            <Pressable
+              key={i}
+              onPress={() => setSlide(i)}
+              hitSlop={10}
+              style={[styles.dot, i === slide && styles.dotActive]}
+              accessibilityLabel={`Go to slide ${i + 1}`}
+            />
+          ))}
+        </View>
 
         {/* Bottom actions */}
         <Animated.View entering={FadeInUp.delay(300).duration(500)} style={styles.footer}>
           <Pressable onPress={goLogin} hitSlop={12}>
             <Text style={styles.skip}>Skip</Text>
           </Pressable>
-          <Pressable onPress={goLogin} style={({ pressed }) => [pressed && styles.pressed]}>
+          <Pressable onPress={goNext} style={({ pressed }) => [pressed && styles.pressed]}>
             <LinearGradient colors={AuthTheme.gradients.cta} style={styles.arrowBtn}>
               <Ionicons name="arrow-forward" size={26} color="#fff" />
             </LinearGradient>
@@ -96,13 +155,19 @@ export default function OnboardingScreen() {
           </Pressable>
         </Animated.View>
       </View>
+      </ScrollView>
     </AuthBackground>
   );
 }
 
-const ORB = Math.min(width * 0.72, 300);
+// E5: the orb is capped by viewport height too — the fixed content
+// totalled ~722 px against a 577 px viewport, so Skip/Terms fell
+// below the fold. The ScrollView above is the backstop: even if the
+// content still overflows, the footer stays reachable.
+const ORB = Math.min(width * 0.72, 300, Math.max(160, height - 420));
 
 const styles = StyleSheet.create({
+  scroll: { flexGrow: 1 },
   root: { flex: 1, paddingHorizontal: 28, paddingTop: 64, paddingBottom: 40 },
   brandRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   brandText: {
@@ -186,6 +251,20 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 17,
   },
+  dots: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 24,
+  },
+  dot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: 'rgba(255,255,255,0.3)',
+  },
+  dotActive: { width: 24, backgroundColor: '#22d3ee' },
   footer: {
     flex: 1,
     flexDirection: 'row',

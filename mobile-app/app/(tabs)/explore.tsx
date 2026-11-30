@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -7,9 +7,11 @@ import {
   ScrollView,
   ActivityIndicator,
   Alert,
+  Platform,
   Switch,
   TextInput,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
@@ -32,6 +34,10 @@ import { MAX_AVATAR_BYTES, detectImageMime } from '../../utils/mediaValidation';
 // short-lived signed URL, minted on every profile load / photo change.
 // Legacy rows stored a full public URL — the path is extracted from those.
 const AVATAR_SIGN_TTL_SECONDS = 3600;
+// Stale-while-revalidate cache for the profile row (B12): the last
+// loaded profile renders instantly on revisit; the signed avatar URL
+// is never cached (it expires within the hour) and re-mints on refresh.
+const PROFILE_CACHE_KEY = 'cachedProfile';
 const resolveAvatarDisplayUrl = async (stored: string | null, uid: string | null): Promise<string | null> => {
   if (!stored || !uid) return null;
   const match = stored.match(/avatars\/(.+?)(\?|$)/);
@@ -60,6 +66,9 @@ export default function PremiumProfileScreen() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [profile, setProfile] = useState<any>(null);
+  // Which account the on-screen (possibly cached) profile belongs to
+  // — a cached row from another account must never flash as this user's.
+  const shownProfileIdRef = useRef<string | null>(null);
   const [avatarDisplayUrl, setAvatarDisplayUrl] = useState<string | null>(null);
   const [userId, setUserId] = useState<string | null>(null);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
@@ -76,7 +85,27 @@ export default function PremiumProfileScreen() {
   const [deleteGoogleOnly, setDeleteGoogleOnly] = useState<boolean | null>(null);
 
   useEffect(() => {
-    fetchProfile();
+    // Stale-while-revalidate: the last profile renders instantly and
+    // the network refreshes it behind — the old code awaited four
+    // sequential calls (session, ensure, select, signed URL) before
+    // showing anything, 10–15 s on revisit.
+    void (async () => {
+      try {
+        const raw = await AsyncStorage.getItem(PROFILE_CACHE_KEY);
+        if (raw) {
+          const cached = JSON.parse(raw);
+          if (cached && typeof cached.id === 'string') {
+            shownProfileIdRef.current = cached.id;
+            setProfile(cached);
+            setUserId(cached.id);
+            setLoading(false);
+          }
+        }
+      } catch {
+        /* no cache — the loader stays until the fetch lands */
+      }
+      await fetchProfile();
+    })();
     fetchAuditEvents().then(setAuditLog);
   }, []);
 
@@ -113,12 +142,23 @@ export default function PremiumProfileScreen() {
         return;
       }
       setUserId(user.id);
+      // A cached profile from another account (sign-out → sign-in as
+      // someone else) must never flash as this user's: drop it and
+      // go back to the loader.
+      if (shownProfileIdRef.current && shownProfileIdRef.current !== user.id) {
+        shownProfileIdRef.current = null;
+        await AsyncStorage.removeItem(PROFILE_CACHE_KEY).catch(() => {});
+        setProfile(null);
+        setLoading(true);
+      }
       // Users who signed up before the profiles flow existed may have
       // no row — create it from auth metadata before selecting.
       await ensureProfile(user);
       const { data, error } = await supabase.from('profiles').select('*').eq('id', user.id).single();
       if (error) throw error;
       setProfile(data);
+      shownProfileIdRef.current = user.id;
+      await AsyncStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(data)).catch(() => {});
       setLoadError(null);
       setAvatarDisplayUrl(await resolveAvatarDisplayUrl(data?.avatar_url, user.id));
     } catch (error: any) {
@@ -137,10 +177,17 @@ export default function PremiumProfileScreen() {
         showAppDialog('Not signed in', 'Please sign in again to change your photo.');
         return;
       }
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        showAppDialog('Permission needed', 'Allow photo access in Settings to set a profile photo.');
-        return;
+      // Chrome counts the file-picker click as a user gesture only
+      // when it happens inside the tap — an awaited permission prompt
+      // first breaks the chain and the picker never opens, so on web
+      // the picker launches directly (the browser asks for the file
+      // itself; no media-library permission exists there).
+      if (Platform.OS !== 'web') {
+        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!perm.granted) {
+          showAppDialog('Permission needed', 'Allow photo access in Settings to set a profile photo.');
+          return;
+        }
       }
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
@@ -217,6 +264,27 @@ export default function PremiumProfileScreen() {
     } catch (err: any) {
       showAppDialog('System Error', 'Failed to close session: ' + err.message);
     }
+  };
+
+  // L9: sign out of ALL devices — revokes every session, not just
+  // this one (plain signOut above is local-scope only, so a stolen
+  // session on another device survives a logout). Confirm first:
+  // this signs the user out everywhere, including this device.
+  const handleSignOutAll = () => {
+    showAppDialog('Sign Out Everywhere?', 'This signs you out on all devices, including this one. Use it if you think someone else is signed in as you.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Sign Out Everywhere',
+        onPress: async () => {
+          try {
+            const { error } = await supabase.auth.signOut({ scope: 'global' });
+            if (error) throw error;
+          } catch (err: any) {
+            showAppDialog('System Error', 'Failed to sign out everywhere: ' + err.message);
+          }
+        },
+      },
+    ]);
   };
 
   // Delete account (12.3/13.6): re-auth first (proves the person
@@ -367,16 +435,25 @@ export default function PremiumProfileScreen() {
 
   return (
     <View style={styles.root}>
-      <TouchableOpacity
-        onPress={handleSignOut}
-        style={styles.fixedLogoutBtn}
-        activeOpacity={0.7}
-        hitSlop={{ top: 20, bottom: 20, left: 20, right: 20 }}
-      >
-        <View style={styles.logoutBtn}>
-          <Ionicons name="log-out-outline" size={22} color={Theme.colors.error} />
-        </View>
-      </TouchableOpacity>
+      <View style={styles.fixedLogoutRow}>
+        <TouchableOpacity
+          onPress={handleSignOutAll}
+          style={styles.signOutAllBtn}
+          activeOpacity={0.7}
+          hitSlop={{ top: 20, bottom: 20, left: 20, right: 20 }}
+        >
+          <Text style={styles.signOutAllText}>Sign out of all devices</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          onPress={handleSignOut}
+          activeOpacity={0.7}
+          hitSlop={{ top: 20, bottom: 20, left: 20, right: 20 }}
+        >
+          <View style={styles.logoutBtn}>
+            <Ionicons name="log-out-outline" size={22} color={Theme.colors.error} />
+          </View>
+        </TouchableOpacity>
+      </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         <View style={styles.header}>
@@ -585,7 +662,22 @@ const styles = StyleSheet.create({
   scrollContent: { padding: 20, paddingTop: 64 },
   header: { marginBottom: 26 },
   headerTitle: { ...Theme.type.title1, color: Theme.colors.onSurface },
-  fixedLogoutBtn: { position: 'absolute', right: 20, top: 62, zIndex: 999 },
+  fixedLogoutRow: {
+    position: 'absolute',
+    right: 20,
+    top: 62,
+    zIndex: 999,
+    flexDirection: 'row',
+    gap: 10,
+    alignItems: 'center',
+  },
+  signOutAllBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 999,
+    backgroundColor: Theme.colors.errorContainer,
+  },
+  signOutAllText: { ...Theme.type.caption1, fontWeight: '600', color: Theme.colors.error },
   logoutBtn: {
     width: 46,
     height: 46,

@@ -129,16 +129,18 @@ test("rankCandidates: output carries distanceKm + score but NEVER coordinates", 
   assert.equal(one.name, "Asha");
   assert.equal(one.role, "family");
   assert.equal(one.available, true);
-  assert.ok(typeof one.distanceKm === "number" && one.distanceKm > 0);
+  // M-05: 0.5 km coarsening — a guardian ~0.15 km away reports 0.
+  assert.ok(typeof one.distanceKm === "number" && one.distanceKm >= 0);
   assert.ok(typeof one.score === "number" && one.score > 0 && one.score <= 1);
   assert.ok(!("lat" in one) && !("lng" in one), "coordinates must not leak");
   assert.equal(JSON.stringify(one).includes("28.601"), false);
 });
 
-test("rankCandidates: distanceKm is rounded to 0.1 km", () => {
+test("rankCandidates: distanceKm is coarsened to 0.5 km steps (M-05 trilateration)", () => {
   const c = { guardian: guardian({ id: "g1" }), lat: 28.601, lng: 77.201, updatedAt: freshAt };
   const [one] = rankCandidates([c], { lat: 28.6, lng: 77.2, radiusKm: DEFAULT_RADIUS_KM, nowMs: NOW });
-  assert.equal(one.distanceKm, Math.round(one.distanceKm * 10) / 10);
+  assert.equal(one.distanceKm, Math.round(one.distanceKm * 2) / 2);
+  assert.equal(one.distanceKm, 0, "~0.15 km coarsens to 0");
 });
 
 test("rankCandidates: invalid search point throws, never silently matches the world", () => {

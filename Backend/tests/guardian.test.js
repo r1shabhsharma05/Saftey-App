@@ -65,15 +65,17 @@ test("createGuardian: unknown role throws; empty name throws; empty userId throw
   assert.throws(() => makeGuardian({ userId: "x".repeat(129) }), /Invalid guardian user/);
 });
 
-test("issueCode: returns a 6-digit code; stores salted hash (never the code), 10-min expiry, 0 attempts", () => {
+test("issueCode: returns a 6-digit code; stores scrypt hash (never the code), 10-min expiry, 0 attempts", () => {
   const g = makeGuardian();
   const { code } = issueCode(g, { nowMs: NOW });
   assert.match(code, /^\d{6}$/);
   assert.equal(g.verification.attempts, 0);
   assert.equal(g.verification.expiresAt, new Date(NOW + CODE_TTL_MS).toISOString());
-  assert.match(g.verification.hash, /^[0-9a-f]{64}$/);
+  // M-20: scrypt hash, self-describing format — the salt rides
+  // inside the hash, so the separate salt column is null for new codes.
+  assert.match(g.verification.hash, /^scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}$/);
   assert.equal(g.verification.hash.includes(code), false);
-  assert.match(g.verification.salt, /^[0-9a-f]{32}$/);
+  assert.equal(g.verification.salt, null);
   assert.equal(CODE_TTL_MS, 10 * 60 * 1000);
 });
 

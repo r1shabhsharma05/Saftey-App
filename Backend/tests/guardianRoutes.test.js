@@ -121,11 +121,12 @@ test("POST /guardians: same phone twice → same record, no duplicate (name upda
   assert.equal(guardianStore._size(), 1);
 });
 
-test("POST /guardians: same phone, different userId → 409 (cannot claim another user's guardian record)", async () => {
+test("POST /guardians: same phone, different userId → generic 400, no oracle (L-04)", async () => {
   const first = await register();
   assert.equal(first.status, 200);
-  // A second JWT user (other-token) claiming the same phone is 409 —
-  // the record belongs to whoever registered it first.
+  // A second JWT user (other-token) claiming the same phone gets a
+  // GENERIC 400 — the old 409 "already registered to another
+  // guardian" told anyone whether a number is a registered guardian.
   setupJwtAuth({
     "test-token": { id: "test-user", email: "test@example.com" },
     "other-token": { id: "user-2", email: "other@example.com" },
@@ -135,8 +136,8 @@ test("POST /guardians: same phone, different userId → 409 (cannot claim anothe
     { userId: "user-2", name: "Someone Else", phone: "+919876543210", role: "family" },
     { ...HEADERS, Authorization: bearer("other-token") }
   );
-  assert.equal(hijack.status, 409);
-  assert.match(hijack.body.error, /already registered/);
+  assert.equal(hijack.status, 400);
+  assert.equal(JSON.stringify(hijack.body).includes("already registered"), false);
 });
 
 test("POST /guardians/:id/request-code: SMS unconfigured → 503 verification-unavailable, no code issued", async () => {

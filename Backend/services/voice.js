@@ -83,17 +83,21 @@ const STT_LANGUAGES = new Set([STT_LANGUAGE]);
 // (voice routes are JWT-only now, so the IP branch is a fallback).
 // Cap: 50 Gnani calls per account per day.
 //
-// The in-memory Map below is now only the fallback: when the DB is
-// unconfigured (migration not applied) or errors, the counter
-// counts locally and FAILS OPEN — voice must never break because
-// the quota store is down. That means the cap is exact only when
-// the DB is up; without it, a flood spread across instances gets
-// 50/day per instance (the old behaviour, now documented here).
-// The read-then-write increment is not atomic — two concurrent
-// calls can both read N and write N+1, undercounting by one. The
-// cap is a cost guard, not a billing boundary, so that is accepted;
-// a strict atomic counter would need a Postgres RPC (not added).
+// L-03 atomicity ladder (cheapest atomic primitive wins):
+//   1. Upstash Redis when configured — checkRateLimit is an atomic
+//      INCR (services/redis.js), so the increment is exact across
+//      instances. This is the primary path.
+//   2. Postgres gnani_daily_usage when the DB is configured —
+//      read-then-write, NOT atomic: two concurrent calls can both
+//      read N and write N+1, undercounting by one. PostgREST has no
+//      increment operator (a PATCH sets literal values), so a true
+//      atomic Postgres increment needs an RPC migration — NOT added
+//      here; that is the follow-up if Upstash is ever removed.
+//   3. In-memory Map otherwise — fails OPEN (voice must never break
+//      because the quota store is down) and is per-instance; the
+//      cap is then 50/day per instance. Documented, not hidden.
 const { dbStatus, dbSelectOne, dbUpsert } = require("./supabaseDb");
+const { redisStatus, checkRateLimit, cacheGet } = require("./redis");
 const GNANI_DAILY_CAP = 50;
 const gnaniDailyCounts = new Map(); // `${key}:${YYYY-MM-DD}` -> calls (fallback only)
 const gnaniQuotaKey = (req) =>
@@ -110,12 +114,22 @@ const memoryQuota = (key) => {
   return gnaniDailyCounts.get(gnaniDayKey(key)) || 0;
 };
 const checkGnaniQuota = async (key) => {
+  // L-03 (1): atomic shared counter — a plain GET peek, no increment.
+  if (redisStatus().configured) {
+    try {
+      const raw = await cacheGet(`gnani:${gnaniRowId(key)}`);
+      const used = Number(raw) || 0;
+      return { allowed: used < GNANI_DAILY_CAP, used, remaining: Math.max(0, GNANI_DAILY_CAP - used), shared: true, atomic: true };
+    } catch (err) {
+      console.log("❌ Gnani quota Redis peek failed, falling through:", err.message);
+    }
+  }
   if (dbStatus().configured) {
     try {
       const res = await dbSelectOne("gnani_daily_usage", gnaniRowId(key));
       const used = res.ok ? Number(res.row?.count) || 0 : 0;
       if (res.ok || res.reason === "not_found") {
-        return { allowed: used < GNANI_DAILY_CAP, used, remaining: Math.max(0, GNANI_DAILY_CAP - used), shared: true };
+        return { allowed: used < GNANI_DAILY_CAP, used, remaining: Math.max(0, GNANI_DAILY_CAP - used), shared: true, atomic: false };
       }
       console.log("❌ Gnani quota read failed, failing open to memory:", res.reason);
     } catch (err) {
@@ -123,9 +137,24 @@ const checkGnaniQuota = async (key) => {
     }
   }
   const used = memoryQuota(key);
-  return { allowed: used < GNANI_DAILY_CAP, used, remaining: Math.max(0, GNANI_DAILY_CAP - used), shared: false };
+  return { allowed: used < GNANI_DAILY_CAP, used, remaining: Math.max(0, GNANI_DAILY_CAP - used), shared: false, atomic: false };
 };
 const recordGnaniCall = async (key) => {
+  // L-03 (1): ONE atomic INCR decides allowed/used — no
+  // read-then-write race. The rolling 24 h window starts at the
+  // first call of the day-key; the key itself is calendar-day
+  // scoped, so a new day is a new counter regardless.
+  if (redisStatus().configured) {
+    try {
+      const verdict = await checkRateLimit(`gnani:${gnaniRowId(key)}`, GNANI_DAILY_CAP, 24 * 60 * 60);
+      if (verdict) {
+        return { allowed: verdict.allowed, used: verdict.count, remaining: Math.max(0, GNANI_DAILY_CAP - verdict.count), shared: true, atomic: true };
+      }
+      console.log("❌ Gnani quota Redis increment failed, falling through to Postgres/memory");
+    } catch (err) {
+      console.log("❌ Gnani quota Redis increment failed, falling through to Postgres/memory:", err.message);
+    }
+  }
   if (dbStatus().configured) {
     try {
       const current = await checkGnaniQuota(key);
@@ -137,14 +166,16 @@ const recordGnaniCall = async (key) => {
         updated_at: new Date().toISOString(),
       };
       const saved = await dbUpsert("gnani_daily_usage", row);
-      if (saved.ok) return;
+      if (saved.ok) return { allowed: row.count <= GNANI_DAILY_CAP, used: row.count, remaining: Math.max(0, GNANI_DAILY_CAP - row.count), shared: true, atomic: false };
       console.log("❌ Gnani quota write failed, counting in memory:", saved.reason);
     } catch (err) {
       console.log("❌ Gnani quota write failed, counting in memory:", err.message);
     }
   }
   const k = gnaniDayKey(key);
-  gnaniDailyCounts.set(k, (gnaniDailyCounts.get(k) || 0) + 1);
+  const used = (gnaniDailyCounts.get(k) || 0) + 1;
+  gnaniDailyCounts.set(k, used);
+  return { allowed: used <= GNANI_DAILY_CAP, used, remaining: Math.max(0, GNANI_DAILY_CAP - used), shared: false, atomic: false };
 };
 
 const voiceConfig = () => ({

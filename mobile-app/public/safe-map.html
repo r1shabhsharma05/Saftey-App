@@ -123,6 +123,37 @@
   };
   var DEFAULT_CENTER = { lat: 28.6139, lng: 77.2090 }; // New Delhi (fallback only)
 
+  // M-01: places arriving in ?places=, the localStorage cache, or a
+  // postMessage are UNTRUSTED input, not app data — a crafted link can
+  // carry any JSON. Validate each place at parse time and drop anything
+  // that fails: lat/lng coerced to finite numbers in range, name a
+  // string, category from the page's own allowlist (unknown → 'other').
+  // Names render via textContent / deck.gl TextLayer, never innerHTML,
+  // so a hostile name is inert text even before this check.
+  var VALID_CATEGORIES = {};
+  Object.keys(CATEGORY_COLORS).forEach(function (c) { VALID_CATEGORIES[c] = true; });
+  function validCoords(lat, lng) {
+    return isFinite(lat) && isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+  }
+  function validatePlace(p) {
+    if (!p || typeof p !== 'object') return null;
+    var lat = Number(p.lat), lng = Number(p.lng);
+    if (!validCoords(lat, lng)) return null;
+    var category = typeof p.category === 'string' && VALID_CATEGORIES[p.category] ? p.category : 'other';
+    var name = typeof p.name === 'string' && p.name.trim()
+      ? p.name.trim()
+      : (CATEGORY_LABELS[category] || 'Safe place');
+    return {
+      id: (typeof p.id === 'string' || typeof p.id === 'number') ? p.id : (lat + ',' + lng),
+      lat: lat, lng: lng, name: name, category: category
+    };
+  }
+  function validatePlaces(list) {
+    if (!Array.isArray(list)) return null;
+    var out = list.map(validatePlace).filter(function (p) { return p !== null; });
+    return out.length ? out : null;
+  }
+
   function showError(msg) {
     document.getElementById('loading').classList.add('hidden');
     document.getElementById('error').style.display = 'flex';
@@ -146,28 +177,43 @@
   // triggers a browser-geolocation attempt for the user's real position.
   function readInput() {
     var injected = window.SAFELIFE_DATA || null;
-    if (injected && injected.lat && injected.lng) {
-      return { lat: injected.lat, lng: injected.lng, places: injected.places || null, source: 'data' };
+    if (injected && isFinite(Number(injected.lat)) && isFinite(Number(injected.lng))) {
+      var injLat = Number(injected.lat), injLng = Number(injected.lng);
+      if (validCoords(injLat, injLng)) {
+        return { lat: injLat, lng: injLng, places: validatePlaces(injected.places), source: 'data' };
+      }
     }
     try {
       var q = new URLSearchParams(location.search);
       var lat = parseFloat(q.get('lat')), lng = parseFloat(q.get('lng'));
       if (isFinite(lat) && isFinite(lng)) {
         var places = null;
-        if (q.get('places')) places = JSON.parse(decodeURIComponent(q.get('places')));
+        if (q.get('places')) {
+          try { places = validatePlaces(JSON.parse(decodeURIComponent(q.get('places')))); }
+          catch (e) { places = null; } // malformed JSON is no places, never a crash
+        }
         return { lat: lat, lng: lng, places: places, source: 'params' };
       }
     } catch (e) { /* fall through */ }
     return { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng, places: null, source: 'default' };
   }
 
-  // Same resilient chain as the app (app/(tabs)/index.tsx fetchSafePlacesCache):
-  // backend /safe-places proxy first (server-side Overpass, cached), then the
-  // two public Overpass mirrors. Each attempt gets a 25s timeout so a hung
-  // mirror falls through instead of hanging the map forever. Overpass has
-  // been returning 406 / timing out (2026-11-29), which is why the page
-  // previously showed "Could not load safe places" with a single endpoint.
+  // Same resilient chain as the app (app/(tabs)/index.tsx fetchSafePlacesCache),
+  // with one addition: the Google Places prediction (backend
+  // /safe-places/predict) goes FIRST — ranked nearest safe places from
+  // Google Maps data. An empty/unconfigured prediction is NOT a result:
+  // it falls through to the backend /safe-places proxy (server-side
+  // Overpass, cached). L-15: the page NEVER calls Overpass directly —
+  // the query string would carry the user's exact coordinates in the
+  // clear to a third party. If the proxy fails, the page says so
+  // honestly instead of silently falling back to a direct call.
+  // `placesSource` is what the status line reports, so the page never
+  // pretends Places pins are Overpass pins or vice versa; 'unverified'
+  // means the pins came from ?places= / the local cache — validated
+  // for shape (M-01) but not from a live lookup — and is labelled so.
   var BACKEND_URL = 'https://safelife-backend-rish0000-dots-projects.vercel.app';
+  var placesSource = null;
+  var cachedAgeMs = null; // set when serving the localStorage cache (L-09)
 
   function fetchWithTimeout(url, ms) {
     var controller = new AbortController();
@@ -198,6 +244,8 @@
 
   // Places cache (repeat loads show columns instantly while the background
   // refresh runs). 1 h TTL, valid within ~2 km of the cached location.
+  // Cached entries are validated like any other untrusted input (M-01)
+  // and returned with their age, so the page can label them (L-09).
   var PLACES_CACHE_KEY = 'safelife-safe-places-v1';
   function readPlacesCache(lat, lng) {
     try {
@@ -207,7 +255,9 @@
       if (!c || !c.places || !c.places.length) return null;
       if (Date.now() - c.ts > 3600e3) return null;
       if (haversine(lat, lng, c.lat, c.lng) > 2000) return null;
-      return c.places;
+      var places = validatePlaces(c.places);
+      if (!places) return null;
+      return { places: places, ageMs: Date.now() - c.ts };
     } catch (e) { return null; }
   }
   function savePlacesCache(lat, lng, places) {
@@ -217,40 +267,50 @@
   }
 
   function fetchPlaces(lat, lng) {
-    // Police radius 20km, matching the app (was 50km — heavier query).
-    var query = '[out:json];(nwr["amenity"="police"](around:20000,' + lat + ',' + lng + ');'
-      + 'nwr["amenity"~"hospital|clinic|mall|cafe|bank|pharmacy|university|college"](around:10000,' + lat + ',' + lng + ');'
-      + 'nwr["tourism"~"hostel|hotel"](around:10000,' + lat + ',' + lng + ');'
-      + 'nwr["shop"~"mall|supermarket|department_store"](around:10000,' + lat + ',' + lng + '););out center;';
-    var urls = [
-      BACKEND_URL + '/safe-places?lat=' + lat + '&lng=' + lng,
-      'https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(query),
-      'https://overpass.kumi.systems/api/interpreter?data=' + encodeURIComponent(query)
-    ];
-    var lastErr = null;
-    var chain = Promise.reject();
-    urls.forEach(function (url) {
-      chain = chain.catch(function () {
-        return fetchWithTimeout(url, 25000).then(function (data) {
-          // Backend proxy returns { success, places } or the raw Overpass
-          // shape; normalise both to an elements list.
-          if (data && data.places) return data.places;
+    // Google Places prediction first (15s: the backend runs four
+    // parallel 6s searches). A non-empty answer wins immediately; an
+    // empty one — unconfigured key, Places down, budget spent, nothing
+    // nearby — is not a result, it falls through to the backend proxy
+    // below. No direct Overpass call: exact coordinates must not go to
+    // a third party in a plaintext query string (L-15).
+    var chain = fetchWithTimeout(BACKEND_URL + '/safe-places/predict?lat=' + lat + '&lng=' + lng, 15000)
+      .then(function (data) {
+        if (data && Array.isArray(data.places) && data.places.length > 0) {
+          placesSource = 'google-places';
+          cachedAgeMs = null;
+          var valid = validatePlaces(data.places);
+          if (valid) return valid;
+          throw new Error('Places prediction failed validation');
+        }
+        throw new Error('Places prediction empty' + (data && data.reason ? ': ' + data.reason : ''));
+      });
+    chain = chain.catch(function () {
+      return fetchWithTimeout(BACKEND_URL + '/safe-places?lat=' + lat + '&lng=' + lng, 25000)
+        .then(function (data) {
+          placesSource = 'overpass';
+          cachedAgeMs = null;
+          // Backend proxy returns the raw Overpass shape ({ elements });
+          // a { success: false } body is a failed lookup, not places.
           if (data && data.success === false) throw new Error('Backend: ' + (data.error || 'lookup failed'));
           return parseOverpass(data);
         });
-      }).catch(function (e) { lastErr = e; throw e; });
     });
-    return chain.catch(function () { throw lastErr || new Error('Places unreachable'); });
+    return chain;
   }
 
+  // L-15: routing goes through the backend /route proxy (server-side
+  // OSRM, 25 km cap) — the browser never sends exact coordinates to
+  // OSRM in a query string. The proxy answers { coordinates, ... };
+  // adapt it to the { geometry: { coordinates } } shape loadRoute uses.
   function fetchRoute(fromLat, fromLng, toLat, toLng) {
-    var url = 'https://router.project-osrm.org/route/v1/foot/'
-      + fromLng + ',' + fromLat + ';' + toLng + ',' + toLat
-      + '?overview=full&geometries=geojson';
+    var url = BACKEND_URL + '/route?fromLat=' + fromLat + '&fromLng=' + fromLng
+      + '&toLat=' + toLat + '&toLng=' + toLng;
     return fetch(url)
-      .then(function (r) { if (!r.ok) throw new Error('OSRM ' + r.status); return r.json(); })
+      .then(function (r) { if (!r.ok) throw new Error('Route ' + r.status); return r.json(); })
       .then(function (data) {
-        if (data.routes && data.routes[0]) return data.routes[0];
+        if (data && data.success && Array.isArray(data.coordinates) && data.coordinates.length >= 2) {
+          return { geometry: { coordinates: data.coordinates } };
+        }
         throw new Error('No route');
       });
   }
@@ -355,6 +415,24 @@
       overlay.setProps({ layers: layers });
     }
 
+    function fmtAge(ms) {
+      var mins = Math.floor(ms / 60000);
+      if (mins < 1) return 'cached <1m ago';
+      if (mins < 60) return 'cached ' + mins + 'm ago';
+      return 'cached ' + Math.floor(mins / 60) + 'h ' + (mins % 60) + 'm ago';
+    }
+
+    function placesSourceLabel() {
+      if (placesSource === 'google-places') return ' · via Google Places';
+      if (placesSource === 'overpass') return ' · via OpenStreetMap';
+      // M-01/L-09: ?places= and cached pins are validated for shape but
+      // not from a live lookup — the card says so, with the cache age.
+      if (placesSource === 'unverified') {
+        return ' · unverified source' + (cachedAgeMs !== null ? ' · ' + fmtAge(cachedAgeMs) : '');
+      }
+      return '';
+    }
+
     function selectPlace(place) {
       state.nearest = place;
       var dist = haversine(userLat, userLng, place.lat, place.lng);
@@ -363,9 +441,10 @@
       document.getElementById('safeMeta').textContent =
         (CATEGORY_LABELS[place.category] || 'Safe place') + ' · ' + fmtDistance(dist) + ' away · ~' + mins + ' min walk';
       document.getElementById('navBtn').href =
-        'https://www.google.com/maps/dir/?api=1&destination=' + place.lat + ',' + place.lng;
+        'https://www.google.com/maps/dir/?api=1&destination='
+        + encodeURIComponent(place.lat) + ',' + encodeURIComponent(place.lng);
       document.getElementById('safeCard').classList.remove('hidden');
-      document.getElementById('status').textContent = state.places.length + ' safe places nearby';
+      document.getElementById('status').textContent = state.places.length + ' safe places nearby' + placesSourceLabel();
     }
 
     function loadRoute(place) {
@@ -417,14 +496,26 @@
       renderLayers();
     });
 
-    // Let the host app (WebView) push fresh data
+    // Let the host app (WebView) push fresh data. M-01: only the page's
+    // own origin may do that — any other origin's message is dropped,
+    // and the payload is validated like ?places= input. The expected
+    // origin comes from the document URL, not location.origin: inside
+    // a sandboxed iframe (map.web.tsx) location.origin is the opaque
+    // string "null", while the URL still names the real origin the host
+    // app posts from. The host app serves this page from its own
+    // origin, so the document URL's origin IS the app's origin.
     window.addEventListener('message', function (e) {
+      var expectedOrigin;
+      try { expectedOrigin = new URL(location.href).origin; }
+      catch (err) { return; }
+      if (!e.origin || e.origin !== expectedOrigin) return;
       try {
         var d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
-        if (d && d.lat && d.lng) {
-          userLat = d.lat; userLng = d.lng;
+        if (d && validCoords(Number(d.lat), Number(d.lng))) {
+          userLat = Number(d.lat); userLng = Number(d.lng);
           map.flyTo({ center: [userLng, userLat], zoom: 15 });
-          if (d.places) applyPlaces(d.places);
+          var places = validatePlaces(d.places);
+          if (places) { placesSource = 'unverified'; cachedAgeMs = null; applyPlaces(places); }
         }
       } catch (err) { /* ignore malformed messages */ }
     });
@@ -445,9 +536,18 @@
     var placesToken = 0;
     function loadPlacesFor(lat, lng) {
       var token = ++placesToken;
+      placesSource = null; // fresh fetch: label only what this fetch serves
+      cachedAgeMs = null;
       var cached = readPlacesCache(lat, lng);
-      if (cached) applyPlaces(cached);
-      else document.getElementById('status').textContent = 'Finding safe places nearby…';
+      if (cached) {
+        // L-09/M-01: cached pins render instantly but are labelled
+        // unverified + aged — never as a live lookup.
+        placesSource = 'unverified';
+        cachedAgeMs = cached.ageMs;
+        applyPlaces(cached.places);
+      } else {
+        document.getElementById('status').textContent = 'Finding safe places nearby…';
+      }
       fetchPlaces(lat, lng)
         .then(function (places) {
           if (token !== placesToken) return;
@@ -469,6 +569,11 @@
     }
 
     if (input.places && input.places.length) {
+      // ?places= transport (the app's 1–2 s fast-paint path): kept, but
+      // the pins are validated at parse time and labelled unverified
+      // (M-01) — a crafted link can no longer pass as a live lookup.
+      placesSource = 'unverified';
+      cachedAgeMs = null;
       applyPlaces(input.places);
     } else {
       loadPlacesFor(userLat, userLng);

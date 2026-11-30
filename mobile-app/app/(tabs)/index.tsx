@@ -8,6 +8,7 @@ import {
   ActivityIndicator,
   AppState,
   Linking,
+  Platform,
   ScrollView,
   Share,
 } from 'react-native';
@@ -26,6 +27,7 @@ import { Theme } from '../../constants/theme';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import { getAuthHeaders } from '../../utils/apiAuth';
+import { showAppDialog } from '../../utils/dialog';
 import { secureGetItem, secureSetItem, secureRemoveItem } from '../../utils/secureStorage';
 import AlertActiveView from '../../components/AlertActiveView';
 import { rankSafePlaces, calculateBearing, calculateDistance, getCardinalDirection, withSafety, isValidSafety, scoreRouteLocal, combineRouteSafety, sanitizePhone } from '../../utils/escapeLogic';
@@ -52,6 +54,8 @@ import {
 } from '../../utils/journey';
 import { decideBatteryAlert, buildQueuedBatteryAlertPayload, BATTERY_LOW_THRESHOLD, BATTERY_FINAL_THRESHOLD, BATTERY_REARM_LEVEL } from '../../utils/batteryAlerts';
 import { createShakeDetector } from '../../utils/shakeTrigger';
+import { startForceUpdateWatcher, type VersionCheckResult } from '../../utils/forceUpdate';
+import ForceUpdateScreen from '../../components/ForceUpdateScreen';
 import StealthCamera from '../../components/StealthCamera';
 import StealthAudioRecorder from '../../components/StealthAudioRecorder';
 import { enqueueEvidenceChunk, flushEvidenceQueue } from '../../utils/evidenceQueue';
@@ -77,6 +81,10 @@ export default function TacticalDashboard() {
   const [lat, setLat] = useState<string>('Loading...');
   const [lng, setLng] = useState<string>('Loading...');
   const [batteryLevel, setBatteryLevel] = useState(0);
+  // Render mirror of batteryKnownRef: the ref gates logic, this state
+  // drives the card — without it the card can only render the clamped
+  // 0, which reads as a dead battery on devices that report -1.
+  const [batteryKnown, setBatteryKnown] = useState(false);
   // D11: charging state gates battery alerts (a plugged-in phone at
   // 10% is not dying). null = the OS cannot say; unknown never blocks.
   const [batteryCharging, setBatteryCharging] = useState<boolean | null>(null);
@@ -236,6 +244,31 @@ export default function TacticalDashboard() {
   // NetInfo + AppState can fire flushes at the same moment; without
   // this guard the same queued SOS would be POSTed twice.
   const flushInFlightRef = useRef(false);
+  // M-10: cancel generation. handleCancelQueuedSOS bumps this; a
+  // flush captures it at start and checks it after the POST — a
+  // cancel that lands mid-flight must neither resurrect the queue
+  // entry nor report a success for an SOS the user stopped.
+  const cancelGenerationRef = useRef(0);
+  // M-13: a foreground re-check that finds this build below the min
+  // blocks the tab with the same no-bypass screen _layout uses.
+  const [forceUpdate, setForceUpdate] = useState<{
+    minSupportedVersion?: string;
+    latestVersion?: string;
+  } | null>(null);
+  // M-14: a voice/shake trigger does not send at once — it arms a
+  // 10 s on-device cancel window. The ref holds the live timer and
+  // source for the AppState listener (which closes over first-render
+  // state); the state drives the countdown banner.
+  const [pendingTrigger, setPendingTrigger] = useState<{
+    source: 'voice' | 'shake';
+    secondsLeft: number;
+  } | null>(null);
+  const pendingTriggerRef = useRef<{ source: 'voice' | 'shake' } | null>(null);
+  const pendingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // M-14: backgrounded mid-window — the SOS is not sent while the
+  // app is backgrounded (no UI to cancel it there); it fires the
+  // moment the app returns to the foreground instead.
+  const pendingSendOnReturnRef = useRef(false);
   const lastFetchTime = useRef<number>(0);
   const locSubRef = useRef<Location.LocationSubscription | null>(null);
   const batSubRef = useRef<{ remove: () => void } | null>(null);
@@ -291,10 +324,12 @@ export default function TacticalDashboard() {
         // "Battery: -100%" into SOS messages. Clamp unknowns to 0.
         const level = await Battery.getBatteryLevelAsync();
         batteryKnownRef.current = level >= 0;
+        setBatteryKnown(level >= 0);
         setBatteryLevel(level >= 0 ? Math.round(level * 100) : 0);
 
         batSubRef.current = Battery.addBatteryLevelListener(({ batteryLevel }) => {
           batteryKnownRef.current = batteryLevel >= 0;
+          setBatteryKnown(batteryLevel >= 0);
           setBatteryLevel(batteryLevel >= 0 ? Math.round(batteryLevel * 100) : 0);
         });
 
@@ -343,8 +378,26 @@ export default function TacticalDashboard() {
     // on launch and every time the app returns to the foreground.
     flushPendingSOS();
     flushPendingBatteryAlert();
+    // M-13: re-check the force-update gate on every foreground
+    // return, not just at launch — a stale build must not run all
+    // day because /version was unreachable at 8 am.
+    const stopForceUpdateWatcher = startForceUpdateWatcher(BACKEND_URL, (result: VersionCheckResult) => {
+      setForceUpdate({
+        minSupportedVersion: result.minSupportedVersion,
+        latestVersion: result.latestVersion,
+      });
+    });
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
+        // M-14: backgrounded mid-cancel-window — the armed SOS
+        // fires now that the user is back and can see the screen.
+        if (pendingSendOnReturnRef.current && pendingTriggerRef.current) {
+          const source = pendingTriggerRef.current.source;
+          pendingSendOnReturnRef.current = false;
+          pendingTriggerRef.current = null;
+          setPendingTrigger(null);
+          void sendSOSRef.current(source);
+        }
         flushPendingSOS();
         flushPendingBatteryAlert();
         flushEvidenceQueueNow();
@@ -352,6 +405,15 @@ export default function TacticalDashboard() {
         // it now (no-op when it is already running).
         if (!locSubRef.current) void startLocationWatch();
       } else if (state === 'background' || state === 'inactive') {
+        // M-14: freeze the cancel window while backgrounded — the
+        // countdown cannot run where the user cannot see or cancel
+        // it. The SOS is deferred to the foreground (flag above),
+        // not dropped and not sent blind.
+        if (pendingTriggerRef.current) {
+          if (pendingTimerRef.current) clearInterval(pendingTimerRef.current);
+          pendingTimerRef.current = null;
+          pendingSendOnReturnRef.current = true;
+        }
         // O-11.1: tear the GPS watch DOWN on background — the old
         // code only gated its output while the watch kept running
         // (and the OS kept the GPS radio hot).
@@ -404,6 +466,9 @@ export default function TacticalDashboard() {
       batStateSubRef.current?.remove();
       appStateSub.remove();
       netInfoSub();
+      stopForceUpdateWatcher();
+      if (pendingTimerRef.current) clearInterval(pendingTimerRef.current);
+      pendingTimerRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -465,8 +530,13 @@ export default function TacticalDashboard() {
     setLocationError(null);
 
     // (b) Cached last-known fix — instant — with a fresh fix refining
-    // it in the background (utils/location.ts).
-    const cached = await getFastFix();
+    // it in the background (utils/location.ts). The refine's fresh fix
+    // used to only land in the cache: with no cached fix the card sat
+    // on 'Loading...' until the watch's first fix, minutes on web.
+    // Hand it to the screen when it lands instead.
+    const cached = await getFastFix((fresh) => {
+      applyCoords({ latitude: fresh.latitude, longitude: fresh.longitude, speed: null });
+    });
     if (cached) {
       applyCoords({ latitude: cached.latitude, longitude: cached.longitude, speed: null });
     }
@@ -1174,6 +1244,10 @@ export default function TacticalDashboard() {
   const flushPendingSOS = async (force = false) => {
     if (flushInFlightRef.current) return;
     flushInFlightRef.current = true;
+    // M-10: the generation at flush start — a cancel that lands
+    // while the POST below is in flight bumps it, and the checks
+    // after the await must honour that cancel.
+    const generation = cancelGenerationRef.current;
     try {
       const raw = await secureGetItem('pendingSOS');
       if (!raw) {
@@ -1195,8 +1269,22 @@ export default function TacticalDashboard() {
         return;
       }
       const result = await postAlertOnce(parsed.payload);
+      // M-10: the user cancelled while this POST was in flight.
+      // Never resurrect the queue entry and never report success
+      // for an SOS the user stopped — the queue item is already
+      // gone (the cancel removed it) and it stays gone.
+      if (cancelGenerationRef.current !== generation) return;
       if (!result.reached) {
-        // Still never reached the server: keep it queued, back off.
+        // Still never reached the server: keep it queued, back off —
+        // but only if the stored entry is still THIS one. Re-read
+        // first: a cancel (or a newer queued SOS) must not be
+        // overwritten by this flush's stale copy.
+        const storedRaw = await secureGetItem('pendingSOS').catch(() => null);
+        const stored = storedRaw ? (JSON.parse(storedRaw) as QueuedSOS | null) : null;
+        if (!stored || stored.queuedAt !== parsed.queuedAt) {
+          setQueuedSOS(!!stored);
+          return;
+        }
         const attempts = (parsed.attempts || 0) + 1;
         const delay = QUEUE_BACKOFF_MS[Math.min(attempts - 1, QUEUE_BACKOFF_MS.length - 1)];
         await secureSetItem(
@@ -1226,6 +1314,27 @@ export default function TacticalDashboard() {
     } finally {
       flushInFlightRef.current = false;
     }
+  };
+
+  // A queued SOS auto-sends on reconnect — without a cancel, a
+  // user who is safe again has no way to stop it. Cancelling drops
+  // the stored payload, so the flush finds nothing to send — and
+  // bumps the generation first, so a flush already in flight (M-10)
+  // cannot re-save the entry or report a success after the cancel.
+  const handleCancelQueuedSOS = async () => {
+    cancelGenerationRef.current += 1;
+    // Honest wording when a flush is mid-flight: the cancel stops
+    // any re-send, but a POST that already reached the server
+    // cannot be recalled — the banner must not claim otherwise.
+    const flushInFlight = flushInFlightRef.current;
+    await secureRemoveItem('pendingSOS').catch(() => {});
+    setQueuedSOS(false);
+    showBanner(
+      'success',
+      flushInFlight
+        ? 'Cancel requested — the queued SOS will not be re-sent. If it already reached SafeLife it cannot be recalled.'
+        : 'Queued SOS cancelled — nothing will be sent.'
+    );
   };
 
   // D26 stealth recording — the recorder components mount with the
@@ -1263,9 +1372,71 @@ export default function TacticalDashboard() {
     const who = userData ? `${userData.first_name} ${userData.last_name}` : 'a SafeLife user';
     const text =
       `SOS! I need help. I am ${who}. My location: ` +
-      `https://maps.google.com/?q=${lat},${lng} (battery ${batteryLevel}%) — sent from SafeLife`;
+      `https://maps.google.com/?q=${lat},${lng} (battery ${batteryKnownRef.current ? `${batteryLevel}%` : 'unknown'}) — sent from SafeLife`;
     Linking.openURL(`sms:?&body=${encodeURIComponent(text)}`).catch(() => {});
   };
+
+  // M-11: one idempotency id per SOS attempt-set. The same id
+  // rides every retry of the same SOS (postAlertWithRetry) and the
+  // queued re-send (the payload is stored whole), so the server can
+  // dedup a retry whose first response was lost instead of
+  // dispatching the same SOS twice. Contract: the backend dedups
+  // on `clientAlertId` — until the server honours it, the id is
+  // sent but duplicates are still possible server-side.
+  const newClientAlertId = (): string => {
+    try {
+      const uuid = (crypto as { randomUUID?: () => string }).randomUUID;
+      if (typeof uuid === 'function') return uuid();
+    } catch {
+      /* fall through to the getRandomValues form below */
+    }
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  };
+
+  // M-14: a voice/shake trigger does not send at once — it arms a
+  // 10 s on-device cancel window (the window voiceTrigger.ts
+  // references as a backstop, which did not exist until now). The
+  // countdown banner is the only thing standing between a false
+  // trigger (TV saying "help help", a bumpy bus) and a live SOS.
+  // The 60 s detector cooldowns still apply after firing.
+  const clearPendingTrigger = () => {
+    if (pendingTimerRef.current) clearInterval(pendingTimerRef.current);
+    pendingTimerRef.current = null;
+    pendingTriggerRef.current = null;
+    pendingSendOnReturnRef.current = false;
+    setPendingTrigger(null);
+  };
+
+  const armTrigger = (source: 'voice' | 'shake') => {
+    if (pendingTriggerRef.current || activeAlertIdRef.current) return;
+    pendingTriggerRef.current = { source };
+    setPendingTrigger({ source, secondsLeft: 10 });
+    const endsAt = Date.now() + 10000;
+    pendingTimerRef.current = setInterval(() => {
+      const left = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+      if (left <= 0) {
+        clearPendingTrigger();
+        void sendSOSAlert(source);
+        return;
+      }
+      setPendingTrigger({ source, secondsLeft: left });
+    }, 1000);
+  };
+
+  const cancelPendingTrigger = () => {
+    clearPendingTrigger();
+    showBanner('success', 'SOS cancelled — nothing was sent.');
+  };
+
+  // Latest armTrigger in a ref so the speech listener (subscribed
+  // once) always arms with fresh state — same pattern as sendSOSRef.
+  const armTriggerRef = useRef(armTrigger);
+  armTriggerRef.current = armTrigger;
 
   const sendSOSAlert = async (triggerSource: SosTriggerSource = 'button') => {
     // In-flight guard: a double-tap (or a tap during the press
@@ -1274,6 +1445,10 @@ export default function TacticalDashboard() {
     // actually went through.
     if (sosInFlightRef.current) return;
     sosInFlightRef.current = true;
+    // M-14: a button SOS supersedes an armed voice/shake trigger —
+    // without this the countdown would fire a second SOS after
+    // this one.
+    clearPendingTrigger();
     // Block only when NO coordinates exist at all — neither a live fix
     // nor a cached one (lat/lng stay 'Loading...' only in that case).
     // Never send placeholder strings: the backend rejects non-numeric
@@ -1301,6 +1476,10 @@ export default function TacticalDashboard() {
       status: isMoving ? 'Moving' : 'Stationary',
       nearestStation,
       contacts: sosContacts,
+      // M-11: idempotency id for this SOS attempt-set (see
+      // newClientAlertId) — same id on every retry and queued
+      // re-send of this SOS; a new SOS gets a new id.
+      clientAlertId: newClientAlertId(),
       // D25/D28: which input fired this SOS — the server allowlists
       // it and records it on the alert (audit + D29 feature logging).
       triggerSource,
@@ -1355,12 +1534,32 @@ export default function TacticalDashboard() {
     }
   };
 
-  const handleSOSPress = () => {
+  // The button asks first: a live SOS goes to family, guardians
+  // and SafeLife at once, and one tap used to fire it with no way
+  // back. The dialog names the recipients so the tap is informed.
+  // Voice and shake triggers get a 10 s cancel window instead
+  // (M-14, armTrigger above) — hands-free means the user cannot
+  // confirm up front, so the window is the confirmation.
+  const handleSOSPress = async () => {
     // One haptic on the semantic event, in the same frame as the
     // visual press (animate-expo). The scale itself is driven by the
     // button's press-in / press-out handlers below.
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    sendSOSAlert();
+    const contacts = await readEmergencyContacts();
+    const recipients =
+      contacts.length > 0
+        ? contacts.map((c) => c.name || c.phone).join(', ')
+        : null;
+    showAppDialog(
+      'Send SOS alert?',
+      recipients
+        ? `This sends a live SOS to SafeLife, nearby guardians and your emergency contacts (${recipients}), with your live location.`
+        : 'No emergency contacts saved — the alert still goes to SafeLife and nearby guardians. Add contacts in the Contacts tab so family gets it too.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Send SOS', style: 'destructive', onPress: () => void sendSOSAlert() },
+      ]
+    );
   };
 
   // D28 voice trigger: latest sendSOSAlert in a ref so the speech
@@ -1372,7 +1571,7 @@ export default function TacticalDashboard() {
   const [voiceStatus, setVoiceStatus] = useState<VoiceListenerStatus>('stopped');
 
   // D28 wake-word listener: "help help" while this tab is mounted
-  // fires the same SOS path as the button (triggerSource 'voice').
+  // arms the 10 s cancel window (M-14) instead of firing at once.
   // Stops while an alert is live (evidence recording owns the mic;
   // sendSOSAlert's in-flight guard is the second lock). No native
   // recognizer (Expo Go) → status 'unavailable', button unaffected.
@@ -1382,14 +1581,14 @@ export default function TacticalDashboard() {
       return;
     }
     const stop = startVoiceListener({
-      onFired: () => void sendSOSRef.current('voice'),
+      onFired: () => armTriggerRef.current('voice'),
       onStatus: setVoiceStatus,
     });
     return stop;
   }, [activeAlertId]);
 
   // D28 shake trigger (swapped into D25 per A7): three sharp shakes
-  // while this tab is mounted fire the same SOS path as the button.
+  // while this tab is mounted arm the 10 s cancel window (M-14).
   // The listener re-subscribes on every location fix so its closure
   // always carries the latest coordinates; an SOS already live (or
   // in flight, inside sendSOSAlert) never double-fires. No
@@ -1403,7 +1602,7 @@ export default function TacticalDashboard() {
         Accelerometer.setUpdateInterval(100);
         subscription = Accelerometer.addListener(({ x, y, z }) => {
           if (activeAlertId) return;
-          if (shakeDetectorRef.current.feed(x, y, z)) void sendSOSAlert('shake');
+          if (shakeDetectorRef.current.feed(x, y, z)) armTrigger('shake');
         });
       })
       .catch(() => {
@@ -1416,15 +1615,49 @@ export default function TacticalDashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeAlertId, lat, lng]);
 
+  // Emergency call: a tel: link that cannot open used to fail
+  // silently on web. Check first and say so honestly instead.
+  const handleCallEmergency = async () => {
+    try {
+      if (await Linking.canOpenURL('tel:112')) {
+        await Linking.openURL('tel:112');
+      } else {
+        showBanner('error', 'Calling is not available here — dial 112 directly.');
+      }
+    } catch {
+      showBanner('error', 'Could not open the dialer — dial 112 directly.');
+    }
+  };
+
   const handleShareLocation = async () => {
     if (lat === 'Loading...') {
       showBanner('error', 'Waiting for a GPS fix before sharing your location.');
       return;
     }
+    const message = `SafeLife — my live location: https://maps.google.com/?q=${lat},${lng}`;
+    if (Platform.OS === 'web') {
+      // Desktop browsers have no share sheet: react-native-web's
+      // Share rejects there, which the old catch swallowed silently.
+      // Use the browser share sheet where it exists, clipboard otherwise.
+      if (typeof navigator.share === 'function') {
+        try {
+          await navigator.share({ text: message });
+          return;
+        } catch {
+          /* dismissed — fall through to the clipboard copy */
+        }
+      }
+      try {
+        await navigator.clipboard.writeText(message);
+        showBanner('success', 'Location link copied — paste it anywhere to share.');
+        return;
+      } catch {
+        showBanner('error', 'Could not share or copy the location link.');
+        return;
+      }
+    }
     try {
-      await Share.share({
-        message: `SafeLife — my live location: https://maps.google.com/?q=${lat},${lng}`,
-      });
+      await Share.share({ message });
     } catch {
       /* dismissed */
     }
@@ -1531,6 +1764,19 @@ export default function TacticalDashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routePlace?.id, routePlace?.lat, routePlace?.lng, lat, lng]);
 
+  // M-13: a foreground re-check found this build below the min —
+  // block the tab with the same no-bypass screen _layout shows at
+  // launch. Rendered here (not in _layout, which checks once) so a
+  // build that goes stale mid-session is still caught.
+  if (forceUpdate) {
+    return (
+      <ForceUpdateScreen
+        minSupportedVersion={forceUpdate.minSupportedVersion}
+        latestVersion={forceUpdate.latestVersion}
+      />
+    );
+  }
+
   if (status === 'ALERT ACTIVE') {
     return (
       <>
@@ -1597,9 +1843,13 @@ export default function TacticalDashboard() {
             {sosBanner.kind === 'error' ? (
               <View style={styles.sosBannerActions}>
                 <TouchableOpacity
+                  // L-17: Retry used to call sendSOSAlert directly,
+                  // bypassing the confirmation dialog the main SOS
+                  // button shows — a retry is still a live SOS to
+                  // family and guardians, so it asks first too.
                   onPress={() => {
                     setSosBanner(null);
-                    sendSOSAlert();
+                    void handleSOSPress();
                   }}
                 >
                   <Text style={styles.sosBannerAction}>Retry</Text>
@@ -1635,6 +1885,26 @@ export default function TacticalDashboard() {
               </TouchableOpacity>
               <TouchableOpacity onPress={sendSOSviaSMS}>
                 <Text style={styles.sosBannerAction}>Send via SMS</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={() => void handleCancelQueuedSOS()}>
+                <Text style={styles.sosBannerAction}>Cancel SOS</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
+
+        {/* M-14: voice/shake cancel window — a 10 s countdown with a
+            Cancel button. Nothing is sent until it lapses; tapping
+            Cancel (or the SOS button, which supersedes it) stops it. */}
+        {pendingTrigger && (
+          <View style={[styles.sosBanner, styles.queuedBanner]}>
+            <Text style={styles.sosBannerText}>
+              {pendingTrigger.source === 'voice' ? 'Voice trigger heard' : 'Shake trigger detected'}
+              {` — sending SOS in ${pendingTrigger.secondsLeft}s. Tap Cancel if this was a false alarm.`}
+            </Text>
+            <View style={styles.sosBannerActions}>
+              <TouchableOpacity onPress={cancelPendingTrigger}>
+                <Text style={styles.sosBannerAction}>Cancel SOS</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -1700,9 +1970,21 @@ export default function TacticalDashboard() {
               </View>
               <View style={styles.coordBox}>
                 <Text style={styles.coordLabel}>Battery</Text>
-                <Text style={[styles.coordValue, { color: batteryLevel < 20 ? Theme.colors.errorText : Theme.colors.successText }]}>
-                  {batteryLevel}%
-                  {batteryCharging && (
+                <Text
+                  style={[
+                    styles.coordValue,
+                    {
+                      color: !batteryKnown
+                        ? Theme.colors.onSurfaceVariant
+                        : batteryLevel < 20
+                          ? Theme.colors.errorText
+                          : Theme.colors.successText,
+                    },
+                  ]}
+                >
+                  {/* Unknown is "—", never a fabricated 0% in red. */}
+                  {batteryKnown ? `${batteryLevel}%` : '—'}
+                  {batteryKnown && batteryCharging && (
                     <Ionicons
                       name="flash"
                       size={12}
@@ -1734,20 +2016,15 @@ export default function TacticalDashboard() {
         {/* Quick actions */}
         <View style={styles.actionsGrid}>
           {[
-            { icon: 'call', label: 'Call', action: () => Linking.openURL('tel:112') },
+            { icon: 'call', label: 'Call', action: () => void handleCallEmergency() },
             { icon: 'share-social', label: 'Share', action: handleShareLocation },
             {
               icon: 'map',
               label: 'Map',
-              action: () => {
-                // Guard like SHARE has: without a GPS fix this used to
-                // open Maps at "Loading...,Loading...".
-                if (lat === 'Loading...' || lng === 'Loading...') {
-                  showBanner('error', 'Waiting for a GPS fix before opening the map.');
-                  return;
-                }
-                Linking.openURL(`https://maps.google.com/?q=${lat},${lng}`);
-              },
+              // In-app map tab: the old Google Maps link needed a GPS
+              // fix first and left the app; the tab has its own fix
+              // and default centre, so no guard is needed here.
+              action: () => router.push('/map'),
             },
             { icon: 'navigate', label: 'Rescue', action: handleNavigateNearest },
           ].map((item, idx) => (
@@ -1913,7 +2190,10 @@ export default function TacticalDashboard() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: Theme.colors.surface },
-  scrollContent: { paddingHorizontal: 20, paddingTop: 60 },
+  // The floating tab bar covers the bottom 104 px (bottom:26 +
+  // height:78) — without this inset the last rows sit under it
+  // even after scrolling to the end.
+  scrollContent: { paddingHorizontal: 20, paddingTop: 60, paddingBottom: 120 },
   header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 },
   headerTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   brandTitle: { ...Theme.type.title2, fontSize: 23, color: Theme.colors.onSurface },

@@ -21,11 +21,12 @@
 // SMS code. No ID document is collected — there is no provider to
 // check one against, so collecting it would be fake security.
 //
-// Verification code: 6 digits, salted SHA-256 hash (never the code
-// itself), 10-min expiry, 5 wrong attempts kills the code, max 3
-// codes/hour per phone. The hash lives in the store (and its Postgres
-// mirror, same RLS lockdown as journeys) so a verify landing on a
-// different Vercel instance can still succeed — the 5-attempt limit
+// Verification code: 6 digits, scrypt hash (services/codeHash.js —
+// M-20; salted SHA-256 was offline-brute-forceable in seconds on a
+// 1M code space), 10-min expiry, 5 wrong attempts kills the code,
+// max 3 codes/hour per phone. The hash lives in the store (and its
+// Postgres mirror, same RLS lockdown as journeys) so a verify landing
+// on a different Vercel instance can still succeed — the 5-attempt limit
 // is enforced by the store, not by hash secrecy. issueCode returns
 // the PLAIN code to its in-process caller only: the route hands it to
 // the SMS adapter and NEVER puts it in a response.
@@ -35,6 +36,7 @@
 // callers must never record a guardian the machine cannot be in.
 const crypto = require("crypto");
 const { normalizePhone } = require("./sms");
+const { hashCode, verifyCodeHash } = require("./codeHash");
 
 const GUARDIAN_ROLES = ["family", "friend", "volunteer", "security"];
 const GUARDIAN_STATES = ["pending", "verified"];
@@ -44,9 +46,6 @@ const CODE_TTL_MS = 10 * 60 * 1000;
 const MAX_CODE_ATTEMPTS = 5;
 const MAX_CODES_PER_HOUR = 3;
 const CODE_REQUEST_WINDOW_MS = 60 * 60 * 1000;
-
-const hashCode = (salt, code) =>
-  crypto.createHash("sha256").update(`${salt}:${code}`).digest("hex");
 
 const createGuardian = ({ userId, name, phone, role } = {}) => {
   const uid = typeof userId === "string" ? userId.trim() : "";
@@ -89,10 +88,12 @@ const issueCode = (guardian, { nowMs = Date.now() } = {}) => {
   }
   guardian.codeRequests.push(nowMs);
   const code = String(crypto.randomInt(0, 10 ** CODE_LENGTH)).padStart(CODE_LENGTH, "0");
-  const salt = crypto.randomBytes(16).toString("hex");
+  // scrypt hash is self-describing (salt inside the value), so salt
+  // is null for new codes; the column stays for legacy rows until
+  // they expire (codeHash.js).
   guardian.verification = {
-    hash: hashCode(salt, code),
-    salt,
+    hash: hashCode(code),
+    salt: null,
     expiresAt: new Date(nowMs + CODE_TTL_MS).toISOString(),
     attempts: 0,
   };
@@ -103,7 +104,9 @@ const issueCode = (guardian, { nowMs = Date.now() } = {}) => {
 // Checks a code against the pending one. Wrong guesses count toward
 // the 5-attempt kill; an expired or exhausted code is cleared so a
 // stale code can never verify later. Comparison is constant-time
-// over equal-length hashes (both are SHA-256 hex).
+// over equal-length hashes (codeHash.js). A successful verify clears
+// the verification, so no legacy hash survives one to re-hash — the
+// legacy fallback only covers codes issued before the scrypt switch.
 const verifyCode = (guardian, code, { nowMs = Date.now() } = {}) => {
   const v = guardian.verification;
   if (!v || typeof v.hash !== "string") throw new Error("No verification code pending");
@@ -112,10 +115,7 @@ const verifyCode = (guardian, code, { nowMs = Date.now() } = {}) => {
     guardian.updatedAt = new Date(nowMs).toISOString();
     throw new Error("Verification code expired — request a new code");
   }
-  const attemptHash = hashCode(v.salt, typeof code === "string" ? code : "");
-  const match =
-    attemptHash.length === v.hash.length &&
-    crypto.timingSafeEqual(Buffer.from(attemptHash), Buffer.from(v.hash));
+  const { match } = verifyCodeHash(typeof code === "string" ? code : "", v.hash, v.salt);
   if (!match) {
     v.attempts += 1;
     if (v.attempts >= MAX_CODE_ATTEMPTS) {

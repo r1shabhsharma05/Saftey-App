@@ -101,13 +101,23 @@ router.post("/guardians", trackingLimiter, requireUser, async (req, res) => {
     return res.status(400).json({ success: false, error: "Invalid guardian role" });
   }
   // One guardian per phone: an existing record for this phone is the
-  // answer, not a duplicate. A different userId claiming the phone is
-  // 409 — the record belongs to whoever registered it first.
+  // answer, not a duplicate. A different userId claiming the phone
+  // is a generic 400 — L-04: the old 409 "already registered to
+  // another guardian" was a phone-registration oracle (409 vs 200
+  // told anyone whether a number is a registered guardian). The
+  // message and status now match the other validation failures in
+  // this route, so a probe learns nothing beyond "not registered".
+  // Residual (honest): a valid request still answers differently
+  // for a registered vs an unregistered number (200 vs 400). Fully
+  // closing that needs the code-step-before-reveal flow — register,
+  // send the code to the number, reveal the guardian only after
+  // the code verifies — which touches guardian.tsx and the verify
+  // flow, so it is a guardian-workstream decision, not this line.
   const existing = await guardianStore.getByPhone(phone);
   if (existing) {
     if (existing.userId !== userId) {
       audit("guardian.register_denied", { actorKey: req.header("x-api-key"), ip: req.ip, meta: { guardianId: existing.id } });
-      return res.status(409).json({ success: false, error: "This phone is already registered to another guardian" });
+      return res.status(400).json({ success: false, error: "Could not register this guardian — please check the details and try again" });
     }
     existing.name = name;
     existing.role = role;
@@ -302,19 +312,41 @@ router.post("/guardians/:id/location", trackingLimiter, requireUser, async (req,
   res.json({ success: true, guardian: toPublic(guardian), locationUpdatedAt: pin.updatedAt });
 });
 
-// 🛰️ NEARBY GUARDIANS — the D20 matching engine over HTTP: verified
-// + available guardians within radiusKm of (lat, lng), ranked
-// best-first. Radius defaults to the plan's 2 km (clamped 0.5–10),
-// limit defaults to 10 (clamped 1–50). Response items carry
-// distanceKm + score — NEVER coordinates.
+// 🛰️ NEARBY GUARDIANS — the D20 matching engine over HTTP, anchored
+// to the caller's own ACTIVE SOS alert (?alertId=). M-05 route half:
+// the anchor is NEVER a client-supplied coordinate — a free lat/lng
+// lets any authenticated caller trilaterate a guardian's pin from
+// the returned distanceKm (W2 coarsened it to 0.5 km steps; the
+// oracle remains, only slower). The only anchor is server-owned:
+// an SOS alert the caller owns, still active, whose pin the server
+// recorded at SOS time. Client lat/lng params are ignored entirely.
+// Radius defaults to the plan's 2 km (clamped 0.5–10), limit
+// defaults to 10 (clamped 1–50). Response items carry distanceKm +
+// score — NEVER coordinates.
 router.get("/guardians/nearby", trackingLimiter, requireUser, async (req, res) => {
-  const { lat, lng } = req.query;
-  if (!isValidLatitude(lat) || !isValidLongitude(lng)) {
-    return res.status(400).json({ success: false, error: "Invalid location data" });
+  const alertId = typeof req.query.alertId === "string" ? req.query.alertId.trim() : "";
+  if (!alertId) {
+    return res.status(400).json({ success: false, error: "An active SOS alert is required — pass alertId" });
+  }
+  const alert = await alertStore.get(alertId);
+  // One generic 404: unknown alert, another user's alert, a closed
+  // alert, and an alert without a usable pin all read the same —
+  // the existence, owner, and state of someone else's SOS never
+  // leak. A "failed" alert is still active (its contacts never got
+  // the SOS — its guardians may be the only rescue path); only a
+  // closed alert is over.
+  if (
+    !alert ||
+    alert.ownerId !== req.user.id ||
+    alert.state === "closed" ||
+    !isValidLatitude(alert.lat) ||
+    !isValidLongitude(alert.lng)
+  ) {
+    return res.status(404).json({ success: false, error: "Alert not found or not active" });
   }
   const radiusKm = clampNumber(req.query.radiusKm, DEFAULT_RADIUS_KM, MIN_RADIUS_KM, MAX_RADIUS_KM);
   const limit = clampNumber(req.query.limit, DEFAULT_LIMIT, 1, MAX_LIMIT, true);
-  const guardians = await findNearbyGuardians({ lat: toNumber(lat), lng: toNumber(lng), radiusKm, limit });
+  const guardians = await findNearbyGuardians({ lat: toNumber(alert.lat), lng: toNumber(alert.lng), radiusKm, limit });
   res.json({ success: true, guardians, radiusKm, limit, count: guardians.length });
 });
 

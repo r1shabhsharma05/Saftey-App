@@ -201,7 +201,7 @@ test("GET /guardians/:id/alerts: no key → 401; unknown → 404; lists the live
   assert.equal(item.lat, SOS_AT.lat);
   assert.equal(item.lng, SOS_AT.lng);
   assert.equal(item.responseState, "notified");
-  assert.equal(item.distanceKm, 0.1);
+  assert.equal(item.distanceKm, 0, "M-05: ~0.15 km coarsens to 0");
   assert.deepEqual(item.messages, []);
   // A closed alert leaves the list.
   const closedId = await deliveredAlertWithGuardian(guardianId);

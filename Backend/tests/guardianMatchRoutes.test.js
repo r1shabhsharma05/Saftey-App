@@ -37,6 +37,7 @@ const app = require("../server");
 const { setupJwtAuth, teardownJwtAuth, bearer } = require("./jwtAuth");
 setupJwtAuth();
 const guardianStore = require("../services/guardianStore");
+const alertStore = require("../services/alertStore");
 const { issueCode } = require("../services/guardian");
 const guardianMatch = require("../services/guardianMatch");
 
@@ -56,8 +57,17 @@ after(async () => {
 });
 beforeEach(() => {
   guardianStore._clearMemory();
+  alertStore._clearMemory();
   guardianMatch._locations.clear();
 });
+
+// An active SOS owned by the JWT user ("test-user"), at the given
+// pin — the only anchor GET /guardians/nearby accepts (M-05).
+const seedAlert = ({ id = "alert-1", ownerId = "test-user", state = "delivered", lat = 28.6, lng = 77.2 } = {}) => {
+  const alert = { id, ownerId, state, lat, lng, createdAt: new Date().toISOString() };
+  alertStore.save(alert);
+  return alert;
+};
 
 const post = (path, body, headers = HEADERS) =>
   fetch(`${base}${path}`, {
@@ -141,17 +151,32 @@ test("POST /guardians/:id/location: verified but off duty still records (toggle-
   assert.equal(res.status, 200);
 });
 
-test("GET /guardians/nearby: no key → 401; missing/bad coordinates → 400", async () => {
-  const noKey = await get("/guardians/nearby?lat=28.6&lng=77.2", { "Content-Type": "application/json" });
+test("GET /guardians/nearby (M-05): no key → 401; no alertId → 400; client lat/lng alone never suffice", async () => {
+  const noKey = await get("/guardians/nearby?alertId=alert-1", { "Content-Type": "application/json" });
   assert.equal(noKey.status, 401);
   assert.equal((await get("/guardians/nearby")).status, 400);
-  assert.equal((await get("/guardians/nearby?lat=91&lng=77.2")).status, 400);
-  assert.equal((await get("/guardians/nearby?lat=28.6&lng=200")).status, 400);
-  assert.equal((await get("/guardians/nearby?lat=abc&lng=77.2")).status, 400);
+  // A lat/lng pair with no alertId is still a 400 — the anchor is
+  // the alert, never a caller-chosen point.
+  assert.equal((await get("/guardians/nearby?lat=28.6&lng=77.2")).status, 400);
+  assert.equal((await get("/guardians/nearby?lat=91&lng=77.2&alertId=")).status, 400);
 });
 
-test("GET /guardians/nearby: empty → 200 with defaults (radius 2 km, limit 10)", async () => {
-  const res = await get("/guardians/nearby?lat=28.6&lng=77.2");
+test("GET /guardians/nearby (M-05): unknown / foreign / closed alert → one generic 404, no oracle", async () => {
+  assert.equal((await get("/guardians/nearby?alertId=no-such-alert")).status, 404);
+  seedAlert({ id: "alert-other", ownerId: "someone-else" });
+  const foreign = await get("/guardians/nearby?alertId=alert-other");
+  assert.equal(foreign.status, 404);
+  assert.equal(foreign.body.error, "Alert not found or not active");
+  seedAlert({ id: "alert-closed", state: "closed" });
+  assert.equal((await get("/guardians/nearby?alertId=alert-closed")).status, 404);
+  // Unknown, foreign, and closed all read identically.
+  const unknown = await get("/guardians/nearby?alertId=no-such-alert");
+  assert.deepEqual(unknown.body, foreign.body);
+});
+
+test("GET /guardians/nearby: active alert → 200 with defaults (radius 2 km, limit 10)", async () => {
+  seedAlert();
+  const res = await get("/guardians/nearby?alertId=alert-1");
   assert.equal(res.status, 200);
   assert.equal(res.body.success, true);
   assert.deepEqual(res.body.guardians, []);
@@ -160,11 +185,12 @@ test("GET /guardians/nearby: empty → 200 with defaults (radius 2 km, limit 10)
 });
 
 test("GET /guardians/nearby: nearest first with distanceKm + score, no coordinates", async () => {
+  seedAlert();
   const near = await verifiedGuardian({ phone: "+919876543211", available: true });
   const far = await verifiedGuardian({ phone: "+919876543212", available: true });
   await post(`/guardians/${near}/location`, { lat: 28.601, lng: 77.201 });
   await post(`/guardians/${far}/location`, { lat: 28.61, lng: 77.21 });
-  const res = await get("/guardians/nearby?lat=28.6&lng=77.2");
+  const res = await get("/guardians/nearby?alertId=alert-1");
   assert.equal(res.status, 200);
   assert.equal(res.body.count, 2);
   assert.deepEqual(res.body.guardians.map((g) => g.id), [near, far]);
@@ -179,21 +205,39 @@ test("GET /guardians/nearby: nearest first with distanceKm + score, no coordinat
   assert.ok(!("lat" in first) && !("lng" in first));
 });
 
+test("GET /guardians/nearby (M-05): client lat/lng are IGNORED — results anchor to the alert pin", async () => {
+  seedAlert({ lat: 28.6, lng: 77.2 });
+  const nearAlert = await verifiedGuardian({ phone: "+919876543211", available: true });
+  await post(`/guardians/${nearAlert}/location`, { lat: 28.601, lng: 77.201 });
+  // A guardian next to the QUERY point but far from the alert pin
+  // must NOT match — and a query point on another continent must
+  // not move the results at all. Either would be the trilateration
+  // oracle: pick a point, read the distance, repeat.
+  const nearQuery = await verifiedGuardian({ phone: "+919876543212", available: true });
+  await post(`/guardians/${nearQuery}/location`, { lat: 0.001, lng: 0.001 });
+  const res = await get("/guardians/nearby?alertId=alert-1&lat=0&lng=0");
+  assert.equal(res.status, 200);
+  assert.equal(res.body.count, 1);
+  assert.equal(res.body.guardians[0].id, nearAlert);
+});
+
 test("GET /guardians/nearby: pending and off-duty guardians never match", async () => {
+  seedAlert();
   const pending = await register({ phone: "+919876543213" });
   // Pending: the location gate refuses (409), so no pin exists at all.
   assert.equal((await post(`/guardians/${pending.body.guardian.id}/location`, { lat: 28.6, lng: 77.2 })).status, 409);
   const offDuty = await verifiedGuardian({ phone: "+919876543214", available: false });
   await post(`/guardians/${offDuty}/location`, { lat: 28.6, lng: 77.2 });
-  const res = await get("/guardians/nearby?lat=28.6&lng=77.2");
+  const res = await get("/guardians/nearby?alertId=alert-1");
   assert.equal(res.body.count, 0);
 });
 
 test("GET /guardians/nearby: radius and limit clamp to their bounds", async () => {
-  const wide = await get("/guardians/nearby?lat=28.6&lng=77.2&radiusKm=50");
+  seedAlert();
+  const wide = await get("/guardians/nearby?alertId=alert-1&radiusKm=50");
   assert.equal(wide.body.radiusKm, 10);
-  const narrow = await get("/guardians/nearby?lat=28.6&lng=77.2&radiusKm=0.1");
+  const narrow = await get("/guardians/nearby?alertId=alert-1&radiusKm=0.1");
   assert.equal(narrow.body.radiusKm, 0.5);
-  const many = await get("/guardians/nearby?lat=28.6&lng=77.2&limit=500");
+  const many = await get("/guardians/nearby?alertId=alert-1&limit=500");
   assert.equal(many.body.limit, 50);
 });
