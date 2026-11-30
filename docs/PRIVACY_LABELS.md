@@ -13,11 +13,11 @@ answers must always match this inventory.
 | Name (first + last) | Sign-up / Google sign-in, `profiles.first_name/last_name` | Supabase `profiles` | Shown on SOS alerts as the sender's name |
 | Email | Sign-up / Google sign-in, `profiles.email` | Supabase `profiles`; Supabase Auth | Used for login, password reset, login-by-phone email lookup |
 | Phone number | Sign-up / login, `profiles.phone` | Supabase `profiles` | E.164-normalised; login + forgot-password lookup key |
-| Date of birth | Sign-up / sign-in DOB prompt, `user_metadata.date_of_birth` | Supabase Auth `user_metadata` only — never in `profiles` | H15/H17: collected to enforce the 13+ age gate; not shared with anyone |
+| Date of birth | Sign-up / sign-in DOB prompt, `profiles.date_of_birth` (server-owned) | Supabase `profiles` (+ mirrored in Auth `user_metadata`) | H15/H17: collected to enforce the 13+ age gate; not shared with anyone |
 | Address | Not collected — nothing writes it; display removed; column dropped by migration `20261116020000_drop_profiles_address.sql` | — (column no longer exists) | **H6 CLOSED:** no address is collected |
 | Profile photo | Gallery pick, `profiles.avatar_url` (storage path only) | Supabase private `avatars` bucket, signed URLs | 5 MB cap, JPEG/PNG/WebP/GIF verified by bytes |
 | Public user ID (`unique_id`, `SL-XXXXXXXX`) | Generated at profile creation | Supabase `profiles` | Display ID only; random since run-2 4.2 (CSPRNG, not `Math.random`) |
-| Precise location | SOS alert + started journeys, incl. journey trail | Supabase `sos_alerts` / `journeys`; Telegram + SMS to chosen contacts; Mapbox / Overpass / OSRM to fetch map data | Only during SOS or a journey the user starts. No background tracking |
+| Precise location | SOS alert + started journeys, incl. journey trail | Supabase `sos_alerts` / `journeys`; Telegram + SMS to chosen contacts; Mapbox / Overpass / OSRM to fetch map data | Only during SOS or a journey the user starts. No background tracking. Precise coords ARE stored while live — the ~1.1 km cell applies only to the anonymised `feature_events` log, not to alerts/journeys. Retention: closed/failed alerts are rounded to the ~1.1 km cell after 90 days, finished journeys deleted after 30 days (`Backend/services/retention.js`; scheduled purge wiring pending — until it is wired, rows persist). Live alerts/journeys are never rounded or deleted |
 | Emergency contacts (names + phones) | User picks from device address book, `emergency_contacts` | Supabase `emergency_contacts` | Only the contacts the user selects are saved. **H6 CLOSED:** `expo-contacts` is justified — picking emergency contacts from the device address book is the core SOS flow |
 | Guardians (names + phones) | User adds, `guardians` | Supabase `guardians` | Verified by 6-digit SMS code before they receive alerts |
 | SOS alert details + status + battery level | SOS / battery-alert calls | Supabase `sos_alerts`; Telegram + SMS to chosen contacts | Battery level at alert time only |
@@ -98,7 +98,7 @@ Play Console (they are his submission, not Muse's).
 | Personal info — Name | Collected (account), not shared except with SOS recipients the user chose |
 | Personal info — Email | Collected (account), not shared |
 | Personal info — Phone number | Collected (account + login), shared with chosen SOS recipients via SMS/Telegram only |
-| Personal info — Date of birth | Collected (account, age gate), not shared — stored in Supabase Auth `user_metadata` only, never in `profiles` |
+| Personal info — Date of birth | Collected (account, age gate), not shared — stored in Supabase `profiles.date_of_birth` (server-owned), mirrored in Auth `user_metadata` |
 | Personal info — Address | Not collected (column dropped by migration `20261116020000_drop_profiles_address.sql`; nothing ever wrote it) |
 | Personal info — User IDs | Collected (Supabase user id + `SL-` display id), not shared |
 | Photos | Collected (profile photo), not shared — private bucket, owner-only signed URLs |

@@ -177,7 +177,7 @@ test("drill 2 — victim SOS: honest 502, guardian notified, contact receipts fa
   assert.equal(read.body.alert.guardians.accepted, 0);
   assert.equal(read.body.alert.guardians.responses[0].guardianId, guardianId);
   assert.equal(read.body.alert.guardians.responses[0].state, "notified");
-  assert.equal(read.body.alert.guardians.responses[0].distanceKm, 0.1);
+  assert.equal(read.body.alert.guardians.responses[0].distanceKm, 0, "M-05: ~0.15 km coarsens to 0");
 });
 
 test("drill 3 — Asha accepts and her live pin moves on the victim read", async () => {

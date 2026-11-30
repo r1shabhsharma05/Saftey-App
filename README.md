@@ -414,10 +414,12 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 SafeLife handles the most sensitive data a phone has — where you are, and who protects you.
 The backend is hardened accordingly:
 
-- **API-key authentication** on every mutating endpoint (`requireApiKey` middleware) —
-  enforced whenever `API_SECRET` is set; production activation is Day 30 (see below)
-- **Rate limiting** per IP on all routes — SOS 30/15 min, tracking 60/min, test 10/hour,
-  safe-places + route 30/min each; 429s are JSON with `Retry-After`
+- **JWT authentication** on every mutating endpoint (`requireUser` middleware —
+  the token is verified against Supabase Auth server-side; the old shared
+  `x-api-key` scheme was removed in run-3)
+- **Rate limiting** per IP on all routes — SOS 30/15 min per IP plus a 50/day
+  per-user cap, tracking 60/min, test 10/hour, safe-places + route 30/min
+  each; 429s are JSON with `Retry-After`
 - **Helmet** security headers on every response; **32 KB** body cap
 - **Strict input validation** — coordinates are type- and range-checked; all strings
   sanitised (control characters stripped); route pairs over 25 km are rejected before
@@ -425,11 +427,66 @@ The backend is hardened accordingly:
 - **CORS locked down** to the app's own origins — unset allowlist means no CORS headers
   (fail closed)
 - **Row-Level Security** on Supabase — users can only ever read/write their own profile,
-  contacts and avatar (6 migrations in `supabase/migrations/`)
+  contacts and avatar (26 migrations in `supabase/migrations/`)
+- **Location retention** — precise SOS/journey coordinates are stored while the alert or
+  journey is live; the ~1.1 km cell applies only to the anonymised feature log, not to
+  alerts/journeys. Closed alerts are rounded to that cell after 90 days and finished
+  journeys deleted after 30 days (`Backend/services/retention.js`; the daily purge
+  runs as a QStash schedule hitting `POST /callbacks/purge-retention` (created
+  2026-11-30, daily 03:00 UTC)
 - **Secret hygiene** — tokens and keys live only in environment variables; `.env` files
   are git-ignored, and `.env.example` templates ship with placeholders
 - **Honest failures** — an unconfigured channel answers `502 channel-not-configured`,
   never a fake success
+
+### Security fixes — 2026-11-30 audit round
+
+A full-project security hunt (141 checks) found 52 new findings plus 18
+partly-open items from the earlier authorization audit; all code-fixable items
+were fixed in this round (details in
+`~/workspace/goals/safelife-ai-app-deployment-premium-overhaul/hidden_files/security-fixes-report-2026-11-30.md`).
+What changed, by control:
+
+- **Signup proof is enforced server-side** — a pre-user-creation Auth hook
+  (`supabase/functions/pre-user-creation`) rejects direct sign-ups under the
+  derived phone-email domain, so the OTP proof, the 13+ age gate, Turnstile
+  and the 8-character password rule can no longer be bypassed by calling
+  Supabase Auth directly. Enabled in the Supabase dashboard and live-verified
+  2026-11-30 — a direct sign-up under the derived phone-email domain now
+  returns 400.
+- **SOS can only reach stored contacts** — `/alert`, `/battery-alert` and
+  journey escalation accept only numbers from the user's server-stored
+  emergency contacts; anything else is dropped, the SOS still fires. SOS
+  retries carry one `clientAlertId` per attempt-set and the server dedups on
+  it, so a lost response no longer creates a duplicate alert.
+- **Places quota is bounded** — `/safe-places/predict` caches per ~100 m grid
+  cell (5 min) and stops at a daily budget (default 100 requests/day, env
+  `PLACES_DAILY_BUDGET`) with a 429 past it; the limiter fails closed when
+  its backend is down.
+- **Evidence and location have retention rules** — the `evidence` bucket is
+  codified in a migration (private, owner-bound paths, size/MIME limits);
+  closed alerts are rounded to the ~1.1 km cell after 90 days and finished
+  journeys deleted after 30 days (`Backend/services/retention.js`).
+- **Age gate at the database layer** — a trigger rejects any
+  `profiles.date_of_birth` under 13; the DOB backfill from client-controlled
+  metadata was removed.
+- **Callbacks and vaults are bounded** — QStash callbacks verify the Upstash
+  signature when keys are configured, job bodies carry IDs only, and the
+  evidence vault caps chunks per call with a cached, truncated result.
+- **Map page treats input as untrusted** — `?places=` data is schema-validated
+  and labelled "unverified source", `postMessage` requires the same origin,
+  the iframe is sandboxed, and the page only talks to the backend proxy (no
+  direct Overpass/OSRM calls).
+- **OTP/guardian codes use scrypt** (was salted SHA-256), the audit trail
+  attributes actions to the signed-in user, and the hardcoded Telegram token
+  was removed from the code (env only).
+
+Owner steps done 2026-11-30 (B1–B7): Auth hook enabled, 4 migrations applied,
+QStash signing keys set + purge schedule created, Turnstile keys set, Brevo key +
+verified sender set, `CORS_ALLOWED_ORIGINS` set, backend redeployed. Still open:
+GCP billing/budget (no billing account linked), httpSMS gateway phone + recharge,
+and OTP signup end-to-end (blocked on httpSMS) — see the fixes report for the
+exact steps.
 
 ---
 
@@ -443,7 +500,7 @@ This section is deliberately honest — a safety app must not oversell itself.
 - Backend serving on Vercel (`/health` → `status: OK`), web app returning 200
 - Telegram delivery configured (1 recipient) — SOS confirmed working by the user, 2026-10-23
 - `GET /route` live — probed 200 with real OSRM geometry (1,629 m / 1,303 s / 69 points)
-- Backend test suite **162/162 passing** on `main`
+- Backend test suite **587/587 passing** (this change, on `main` after push)
 - Google sign-in, offline outbox, live tracking, battery alerts — shipped in code, tested
 
 **⚠️ Shipped in code, NOT live yet**
@@ -453,7 +510,8 @@ This section is deliberately honest — a safety app must not oversell itself.
 - **SMS / WhatsApp / push** — adapters shipped and test-covered; keys, business
   verification and Firebase setup are still pending. `/health` reports all three `false`.
 - **Supabase Postgres mirror** — all migrations applied and verified 2026-11-19 (columns +
-  RLS on 6 tables; `feature_events` applied 2026-11-21). Vercel `SUPABASE_URL` /
+  RLS on 6 tables; `feature_events` applied 2026-11-21; 4 more applied 2026-11-30
+  (DOB/phone-unique, code-hash scrypt, evidence bucket, avatar policy)). Vercel `SUPABASE_URL` /
   `SUPABASE_SERVICE_ROLE_KEY` presence still to be confirmed by the owner.
 - **Upstash shared cache tier** — dormant until the Upstash vars land in Vercel; the
   in-memory cache tier is active.
@@ -468,6 +526,102 @@ This section is deliberately honest — a safety app must not oversell itself.
 - **Low-battery alerts** — decision, send and queue logic are test-covered; no real-phone
   discharge test yet (that proof arrives unannounced, on a real discharge).
 - **APK** — no interim APKs. One final release APK on **Day 30 (2026-11-22)**, phone-tested.
+
+**🔧 Authentication fixes — pushed + deployed 30 Nov 2026 (this change)**
+
+- Session survives reload on web (`sessionStorage`-backed auth storage); the same
+  fix keeps the PKCE verifier alive for web Google sign-in. Trade-off: tokens are
+  readable by any script on the origin — `sessionStorage` (dies on tab close) is
+  the middle ground, `localStorage` would be worse.
+- Forgot-password reworked for phone accounts: the server mints a recovery link
+  for the derived auth email (`<digits>@phone.safelife.app`) via the Admin API
+  with `redirect_to` to the app's reset screen, and emails it to the contact
+  address via Brevo (`Backend/services/mailer.js`). Keys set on Vercel 2026-11-30
+  (B5: `BREVO_API_KEY` + `BREVO_SENDER_EMAIL`); delivery goes live with this
+  deploy. Before that the mint succeeded but nothing was delivered (loud warning
+  in the logs, generic response).
+- Server-side age gate (13+): `profiles.date_of_birth` column + immutability
+  trigger + `requireUser` check; unique constraint on `profiles.phone`.
+  Migration `20261130080000_profiles_dob_phone_unique.sql` — check for duplicate
+  phones before applying.
+- Signup is proof-gated again (C1, option A): details → 6-digit SMS code
+  (OtpCubes) → server-verified proof → `signup/complete` creates the
+  account under the derived auth email computed server-side from the
+  verified phone; the caller's email is the contact email only
+  (`user_metadata.contact_email` + profiles row). Login stays direct
+  mobile+password. **End-to-end OTP signup is blocked on the SMS
+  gateway — the httpSMS account has no gateway phone registered (verified
+  2026-11-30; the API key itself is active), so no code can be delivered until
+  the owner re-registers his Android phone in the httpSMS app and recharges it;
+  the server answers 503 `channel-not-configured` honestly instead of faking delivery.**
+- Login precheck now requires a Turnstile token before spending the victim's
+  attempt budget; reset sends capped at 10/day per phone; account-deletion
+  freshness comes from `lastSignInAt` only (the refresh-defeated `tokenIat`
+  fallback is gone).
+- Onboarding is a real 3-slide carousel now; login↔register has an error
+  boundary instead of a blank white screen; auth cards are capped at 480 px.
+- **Still open (owner steps):** legacy-account live check after this deploy;
+  **httpSMS gateway phone + recharge — without it no signup code can be delivered.**
+  Done 30 Nov (B1–B7): `CORS_ALLOWED_ORIGINS` + redeploy, Supabase Auth settings,
+  `EXPO_PUBLIC_TURNSTILE_SITE_KEY`, Brevo/mail key + verified sender email.
+
+**🔧 Frontend bug fixes — pushed + deployed 30 Nov 2026 (this change)**
+
+- **B1** — SOS button asks first: confirmation dialog (`showAppDialog`) naming
+  the emergency contacts that will be alerted, honest text when none are
+  saved. Voice/shake triggers bypass the dialog and fire directly.
+- **B2** — Queued SOS pill gains "Cancel SOS": drops `pendingSOS` so the
+  auto-send on reconnect has nothing to send, with a success banner.
+- **B4** — New `app/(tabs)/map.web.tsx`: the 3D map loads in a plain iframe
+  on web (`?lat=&lng=&places=`); native `map.tsx` (WebView) untouched.
+- **B6** — Quick actions work: Call checks `tel:112` first and says so on
+  failure; Share uses the browser share sheet, else clipboard + banner
+  (desktop browsers have no share sheet — `Share.share` used to reject
+  silently); Map opens the in-app Map tab.
+- **B7** — "Change photo" on web no longer awaits a permission prompt first
+  (that broke Chrome's user-gesture chain and the picker never opened);
+  the picker launches directly, native keeps the permission flow.
+- **B9** — Battery shows "—" when the level is unknown instead of a fake
+  red 0%; the SMS fallback text says "unknown" too.
+- **B10** — The background GPS refine now hands its fresh fix to the screen
+  instead of only caching it (cold start with no cached fix sat on
+  'Loading…' until the watch's first fix).
+- **B11** — Home scroll content clears the floating tab bar
+  (`paddingBottom: 120` for the 104 px it covers). Onboarding footer was
+  already reachable via the E5 ScrollView at short viewports.
+- **B12** — Profile is stale-while-revalidate: the last cached row renders
+  instantly, the network refreshes behind it (was 4 sequential calls,
+  10–15 s on revisit); a cached row from another account is dropped.
+- **B5** — No change: GuardianCard → `/guardian` was already wired and the
+  E1 error boundary covers the blank render that made the tap look dead.
+- **Still open:** SOS recording works in code only — video/audio 5 s chunks mount
+  on a live alert and queue for upload, but no real-device proof exists yet.
+  (B8 backend/CORS is done — `CORS_ALLOWED_ORIGINS` set + backend redeployed 30 Nov.)
+
+**🔮 Nearest-safe-place prediction — pushed + deployed 30 Nov 2026 (this change)**
+
+- **Model:** new `Backend/services/placesPrediction.js` queries Google
+  Places API (New) Nearby Search (police 20 km, hospital / fire station /
+  pharmacy 10 km, one call per type in parallel) and ranks by distance
+  (haversine), open-now then rating as tiebreaks; returns the ranked list
+  + single nearest place with distance + walking ETA. Key comes from the
+  `GOOGLE_PLACES_API_KEY` env var (server-side only, never in the app);
+  unset key answers `places-not-configured`, API errors answer
+  `places-unavailable` — never fake data.
+- **Route:** `GET /safe-places/predict?lat=&lng=` in `Backend/routes/safePlaces.js`
+  (same coordinate validation + rate limiter as `/safe-places`); the
+  Overpass route is untouched as the fallback.
+- **Map wiring:** `mobile-app/public/safe-map.html` tries `/safe-places/predict`
+  first, then the Overpass chain; the status line says which source served
+  the pins ("via Google Places" / "via OpenStreetMap"), and cached / `?places=`
+  data shows no source claim. Empty/unconfigured prediction falls through,
+  it never blanks the map.
+- **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
+  (mocked fetch only — no live Google call): ranking, tiebreaks, request
+  shape, missing-key / API-error / invalid-coords reasons, route 200/400.
+- **Still open:** the key (`GOOGLE_PLACES_API_KEY`) was set on the backend 30 Nov
+  (Production) but no live Places call has been made yet — do not claim the model
+  works end-to-end until a live test runs after this deploy.
 
 ---
 
@@ -500,7 +654,7 @@ APK, package `com.rishabh.safelifeai`).
 ## 🤝 Contributing
 
 Issues and PRs are welcome. If you're changing the alert flow, please test against
-`POST /test-alert` first, run `npm test` in `Backend/` (527 tests — keep them green),
+`POST /test-alert` first, run `npm test` in `Backend/` (587 tests — keep them green),
 and never commit real secrets — use the `.env.example` templates.
 
 ---

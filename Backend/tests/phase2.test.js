@@ -235,6 +235,10 @@ test("escalation chaos: step 1 with every channel down re-fires only the failed 
   const alert = createAlert({ contactsCount: 1 });
   transition(alert, "dispatching");
   transition(alert, "delivered");
+  // M-08: the callback re-sends the STORED originals and fails
+  // closed without them — a synthetic fixture needs them too.
+  alert.sosMessage = "SOS";
+  alert.sosContacts = [{ phone: "+919999999999", pushToken: "tok-1" }];
   alert.delivery = [
     { channel: "telegram", state: "delivered", sent: 1, failed: 0, attempts: 1 },
     { channel: "sms", state: "failed", sent: 0, failed: 1, attempts: 1, reason: "channel-not-configured" },

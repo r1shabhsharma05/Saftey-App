@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { normalizePhone, smsStatus, sendSms, sendSmsAlert } = require("../services/sms");
+const { normalizePhone, smsStatus, refreshSmsStatus, sendSms, sendSmsAlert, _resetSmsStatusCache } = require("../services/sms");
 const { defaultSenders } = require("../services/delivery");
 
 // Env save/restore helper: these tests flip the httpSMS config.
@@ -51,15 +51,74 @@ test("normalizePhone: strips formatting, rejects junk", () => {
 });
 
 test("smsStatus: configured only when key AND gateway number are set", async () => {
+  // The probe cache is reset per case: smsStatus() kicks off a
+  // background liveness probe on first call, and a stale cached
+  // verdict must never leak across cases.
   await withEnv(UNCONFIGURED, () => {
-    assert.deepEqual(smsStatus(), { configured: false });
+    _resetSmsStatusCache();
+    assert.deepEqual(smsStatus(), { configured: false, gatewayPhone: null, checkedAt: null, probe: "not-configured" });
   });
   await withEnv({ ...CONFIGURED, HTTPSMS_FROM: undefined }, () => {
-    assert.deepEqual(smsStatus(), { configured: false });
+    _resetSmsStatusCache();
+    assert.deepEqual(smsStatus(), { configured: false, gatewayPhone: null, checkedAt: null, probe: "not-configured" });
   });
   await withEnv(CONFIGURED, () => {
-    assert.deepEqual(smsStatus(), { configured: true });
+    _resetSmsStatusCache();
+    // Pre-probe: key + from set means "probably configured, liveness
+    // unknown" — the background probe corrects this within one
+    // round-trip (see the refreshSmsStatus tests below).
+    assert.deepEqual(smsStatus(), { configured: true, gatewayPhone: null, checkedAt: null, probe: "unknown" });
   });
+  _resetSmsStatusCache();
+});
+
+// L-06: the probe reads the account's registered gateway phones.
+// A fake fetchImpl keeps these hermetic (no real httpSMS call).
+test("refreshSmsStatus: phones listed → configured + gatewayPhone true", async () => {
+  await withEnv(CONFIGURED, async () => {
+    _resetSmsStatusCache();
+    const fetchImpl = mockFetch(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => [{ phone: "+15551234567" }],
+    }));
+    const st = await refreshSmsStatus({ fetchImpl });
+    assert.deepEqual(st, { configured: true, gatewayPhone: true, checkedAt: st.checkedAt, probe: "ok" });
+    assert.equal(typeof st.checkedAt, "string");
+    assert.deepEqual(smsStatus(), st, "probe result is cached for smsStatus()");
+    assert.equal(fetchImpl.calls.length, 1);
+    assert.equal(fetchImpl.calls[0].url, "https://api.httpsms.com/v1/phones");
+    assert.equal(fetchImpl.calls[0].opts.headers["x-api-key"], "test-key");
+  });
+  _resetSmsStatusCache();
+});
+
+test("refreshSmsStatus: empty phone list → configured false, no-gateway-phone", async () => {
+  await withEnv(CONFIGURED, async () => {
+    _resetSmsStatusCache();
+    const fetchImpl = mockFetch(async () => ({ ok: true, status: 200, json: async () => [] }));
+    const st = await refreshSmsStatus({ fetchImpl });
+    assert.equal(st.configured, false);
+    assert.equal(st.gatewayPhone, false);
+    assert.equal(st.probe, "no-gateway-phone");
+  });
+  _resetSmsStatusCache();
+});
+
+test("refreshSmsStatus: 401 → invalid-key; network failure → unreachable but configured stays true (fail open)", async () => {
+  await withEnv(CONFIGURED, async () => {
+    _resetSmsStatusCache();
+    const bad = mockFetch(async () => ({ ok: false, status: 401 }));
+    assert.equal((await refreshSmsStatus({ fetchImpl: bad })).probe, "invalid-key");
+    const down = mockFetch(async () => {
+      throw new Error("network down");
+    });
+    const st = await refreshSmsStatus({ fetchImpl: down });
+    assert.equal(st.probe, "unreachable");
+    assert.equal(st.configured, true, "an outage must not flip the send gate off");
+    assert.equal(st.gatewayPhone, null);
+  });
+  _resetSmsStatusCache();
 });
 
 test("sendSms: unconfigured → channel-not-configured, no HTTP call", async () => {

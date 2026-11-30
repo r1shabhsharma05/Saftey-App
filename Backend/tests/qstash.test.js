@@ -4,6 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
 process.env.QSTASH_TOKEN = "fake-qstash-token";
+process.env.PUBLIC_BASE_URL = "https://example.com";
 
 const {
   qstashStatus,
@@ -51,6 +52,17 @@ test("publishDelayed validates url and delay at the boundary", async () => {
     publishDelayed({ url: "https://example.com/x", body: {}, delaySeconds: 1.5 }),
     TypeError
   );
+});
+
+test("publishDelayed refuses a destination outside the public origins (M-08 allowlist)", async () => {
+  const before = sent.length;
+  const res = await publishDelayed({
+    url: "https://evil.example/x",
+    body: {},
+    delaySeconds: 60,
+  });
+  assert.deepEqual(res, { queued: false, reason: "destination-not-allowed" });
+  assert.equal(sent.length, before, "refused before the transport ever sees it");
 });
 
 test("unconfigured publish returns queued:false and never calls transport", async () => {

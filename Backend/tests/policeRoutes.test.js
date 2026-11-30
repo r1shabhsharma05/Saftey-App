@@ -87,6 +87,9 @@ test("route: nearest station found — shape, phone, emergencyNumber, no key nee
       assert.equal(body.station.safety.band, "SAFE");
       assert.equal(body.reason, undefined);
       assert.equal(res.headers.get("x-safeplaces-cache"), "live");
+      // L-09: the body carries the cached flag too, so a cached
+      // station list is labelled instead of rendering as live.
+      assert.equal(body.cached, false);
     } finally {
       restoreAxios();
       await close(server);

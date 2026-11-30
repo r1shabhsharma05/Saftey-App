@@ -89,7 +89,7 @@ test("escalationMessage names the trip, the reason, the last pin and a link", ()
   assert.ok(escalationMessage(j, "stopped", null).length <= 4000);
 });
 
-test("scheduleJourneyEscalation queues a delayed callback with paired contacts", async () => {
+test("scheduleJourneyEscalation queues a delayed callback with ids only (L-07)", async () => {
   const j = makeJourney();
   const before = jobs.length;
   const res = await scheduleJourneyEscalation({ journey: j, kind: "overdue-escalate", delaySeconds: 1800 });
@@ -102,9 +102,9 @@ test("scheduleJourneyEscalation queues a delayed callback with paired contacts",
   assert.equal(job.body.journeyId, j.id);
   assert.equal(job.body.kind, "overdue-escalate");
   assert.ok(job.body.token);
-  // Phones and push tokens ride paired by index, D10's pairing rule.
-  assert.deepEqual(job.body.contacts, ["+919876543210", ""]);
-  assert.deepEqual(job.body.pushTokens, ["", "ExponentPushToken[abc]"]);
+  // L-07/M-08: ids + token only — contacts stay in the stored
+  // journey record for the callback to re-read.
+  assert.deepEqual(Object.keys(job.body).sort(), ["journeyId", "kind", "token"]);
   assert.match(job.deduplicationId, /journey-escalation:/);
 });
 

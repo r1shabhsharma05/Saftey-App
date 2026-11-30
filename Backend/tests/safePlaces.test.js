@@ -308,11 +308,14 @@ test("route: cache header, openNow param, and coordinate validation", async () =
       assert.equal(first.status, 200);
       assert.equal(first.headers.get("x-safeplaces-cache"), "live");
       const body = await first.json();
+      assert.equal(body.cached, false);
       assert.equal(body.elements.length, 3);
       assert.equal(body.elements[0].openNow, true);
       const second = await fetch(`${base}/safe-places?lat=28.8&lng=77.8`);
       assert.equal(second.headers.get("x-safeplaces-cache"), "memory");
-      await second.json();
+      // L-09: the body carries the same flag the header does, so the
+      // map page can label a cached cell instead of rendering it live.
+      assert.equal((await second.json()).cached, true);
       // openNow=1 contract, time-independent: no returned element may
       // be definitively closed, whatever the real clock says.
       const filtered = await fetch(`${base}/safe-places?lat=28.81&lng=77.81&openNow=1`);

@@ -126,3 +126,31 @@ test("POST /auth/profile/dob: DOB already set to the identical value → 200 ide
   assert.deepEqual(res.body, { ok: true });
   assert.equal(adminPuts().length, 0);
 });
+
+// N-06: immutability reads the server-owned profiles column, not
+// user_metadata. The metadata copy is user-writable via updateUser,
+// so a user who cleared it must NOT be able to overwrite a frozen
+// DOB. Here the metadata is empty but the profiles row carries a
+// DOB — the route must still refuse a different value.
+test("POST /auth/profile/dob: profiles column set, metadata empty → different value still 400 (N-06)", async () => {
+  currentDob = null; // metadata cleared — the old code would allow this
+  const { _setDbTransport } = require("../services/supabaseDb");
+  _setDbTransport(async (call) => {
+    if (call.method === "GET" && call.url.includes("/rest/v1/profiles?")) {
+      return { data: [{ id: "test-user", date_of_birth: "2000-01-01" }] };
+    }
+    return { data: [] };
+  });
+  try {
+    const res = await post({ dateOfBirth: "1999-12-31" });
+    assert.equal(res.status, 400);
+    assert.match(res.body.error, /already set/);
+    assert.equal(adminPuts().length, 0);
+    // Same value is still idempotent.
+    const same = await post({ dateOfBirth: "2000-01-01" });
+    assert.equal(same.status, 200);
+    assert.deepEqual(same.body, { ok: true });
+  } finally {
+    _setDbTransport(null);
+  }
+});
