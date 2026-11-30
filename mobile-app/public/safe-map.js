@@ -260,16 +260,17 @@
     map.addControl(overlay);
 
     var state = { places: [], nearest: null, route: null, showRoute: true, pulse: 0 };
+    var fittedView = false; // fit-to-nearest runs once, on first places load
 
-    function renderLayers() {
+    // Smoothness: the old code rebuilt EVERY deck layer 60×/s for the
+    // pulsing dot, which janked low-end phones. Static layers (user dot,
+    // columns, labels, route) are built once and cached; each tick only
+    // rebuilds the small halo. Callers set staticDirty when data moves.
+    var staticLayers = null;
+    var staticDirty = true;
+
+    function buildStaticLayers() {
       var layers = [];
-      // User location — pulsing dot
-      layers.push(new deck.ScatterplotLayer({
-        id: 'user-pulse', data: [{ position: [userLng, userLat] }],
-        getPosition: function (d) { return d.position; },
-        getRadius: 30 + state.pulse * 55, getFillColor: [34, 211, 238, 60],
-        radiusUnits: 'meters', pickable: false
-      }));
       layers.push(new deck.ScatterplotLayer({
         id: 'user', data: [{ position: [userLng, userLat] }],
         getPosition: function (d) { return d.position; },
@@ -304,6 +305,18 @@
           rounded: true, pickable: false
         }));
       }
+      return layers;
+    }
+
+    function renderLayers() {
+      if (staticDirty || !staticLayers) { staticLayers = buildStaticLayers(); staticDirty = false; }
+      // Pulsing halo — the only layer that moves every tick.
+      var layers = [new deck.ScatterplotLayer({
+        id: 'user-pulse', data: [{ position: [userLng, userLat] }],
+        getPosition: function (d) { return d.position; },
+        getRadius: 30 + state.pulse * 55, getFillColor: [34, 211, 238, 60],
+        radiusUnits: 'meters', pickable: false
+      })].concat(staticLayers);
       overlay.setProps({ layers: layers });
     }
 
@@ -325,6 +338,23 @@
       return '';
     }
 
+    // "Kidhar bhaagna hai": bearing from the user to a place, as a
+    // compass arrow + cardinal direction for the bottom card.
+    var DIR_ARROWS = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'];
+    var DIR_NAMES = ['North', 'North-East', 'East', 'South-East', 'South', 'South-West', 'West', 'North-West'];
+    function bearingTo(toLat, toLng) {
+      var dLng = (toLng - userLng) * Math.PI / 180;
+      var lat1 = userLat * Math.PI / 180;
+      var lat2 = toLat * Math.PI / 180;
+      var y = Math.sin(dLng) * Math.cos(lat2);
+      var x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+      return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+    }
+    function dirLabel(deg) {
+      var i = Math.round(deg / 45) % 8;
+      return DIR_ARROWS[i] + ' Run ' + DIR_NAMES[i];
+    }
+
     function selectPlace(place) {
       state.nearest = place;
       var dist = haversine(userLat, userLng, place.lat, place.lng);
@@ -332,6 +362,8 @@
       document.getElementById('safeName').textContent = place.name;
       document.getElementById('safeMeta').textContent =
         (CATEGORY_LABELS[place.category] || 'Safe place') + ' · ' + fmtDistance(dist) + ' away · ~' + mins + ' min walk';
+      document.getElementById('safeDir').textContent =
+        dirLabel(bearingTo(place.lat, place.lng)) + ' — ' + fmtDistance(dist);
       document.getElementById('navBtn').href =
         'https://www.google.com/maps/dir/?api=1&destination='
         + encodeURIComponent(place.lat) + ',' + encodeURIComponent(place.lng);
@@ -350,23 +382,24 @@
           coords.unshift([userLng, userLat]);
           coords.push([place.lng, place.lat]);
           route.geometry.coordinates = coords;
-          state.route = route; renderLayers();
+          state.route = route; staticDirty = true; renderLayers();
         })
         .catch(function () {
           state.route = { geometry: { coordinates: [[userLng, userLat], [place.lng, place.lat]] } };
-          renderLayers();
+          staticDirty = true; renderLayers();
         });
     }
 
-    // Pulse animation for the user dot
-    (function animate() {
+    // Pulse animation for the user dot — a 100 ms tick is plenty for a
+    // 2 s pulse, and it no longer rebuilds every layer 60×/s.
+    setInterval(function () {
       state.pulse = (Date.now() % 2000) / 2000;
       renderLayers();
-      requestAnimationFrame(animate);
-    })();
+    }, 100);
 
     function applyPlaces(places) {
       state.places = places;
+      staticDirty = true;
       if (!places.length) {
         document.getElementById('status').textContent = 'No safe places found nearby';
         document.getElementById('loading').classList.add('hidden');
@@ -380,12 +413,28 @@
       selectPlace(ranked[0]);
       loadRoute(ranked[0]);
       renderLayers();
+      // Google-Maps-like first view: glide the camera so the user and
+      // the nearest options are all on screen at once — the closest
+      // safe places are the ones that matter when someone is in trouble.
+      // Once, on the first places load; the user can pan/zoom after.
+      if (!fittedView) {
+        fittedView = true;
+        var pts = [[userLng, userLat]];
+        ranked.slice(0, 5).forEach(function (p) { pts.push([p.lng, p.lat]); });
+        var lons = pts.map(function (p) { return p[0]; });
+        var lats = pts.map(function (p) { return p[1]; });
+        map.fitBounds(
+          [[Math.min.apply(null, lons), Math.min.apply(null, lats)],
+           [Math.max.apply(null, lons), Math.max.apply(null, lats)]],
+          { padding: 60, maxZoom: 15, duration: 1200 }
+        );
+      }
     }
 
     document.getElementById('routeBtn').addEventListener('click', function () {
       state.showRoute = !state.showRoute;
       this.textContent = state.showRoute ? 'Hide route' : 'Show route';
-      renderLayers();
+      staticDirty = true; renderLayers();
     });
 
     // Let the host app (WebView) push fresh data. M-01: only the page's
@@ -456,7 +505,7 @@
     function setUserLocation(lat, lng) {
       userLat = lat; userLng = lng;
       map.flyTo({ center: [userLng, userLat], zoom: 15 });
-      renderLayers();
+      staticDirty = true; renderLayers();
       loadPlacesFor(userLat, userLng);
     }
 

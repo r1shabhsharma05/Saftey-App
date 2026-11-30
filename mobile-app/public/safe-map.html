@@ -43,6 +43,7 @@
   .card .eyebrow { font-size: 10px; letter-spacing: 0.14em; color: var(--cyan); font-weight: 700; text-transform: uppercase; }
   .card h2 { margin: 4px 0 2px; font-size: 17px; }
   .card p { margin: 0; font-size: 13px; color: var(--dim); }
+  .card .dir { margin-top: 6px; font-size: 15px; font-weight: 700; color: var(--cyan); }
   .card .row { display: flex; gap: 8px; margin-top: 12px; }
   .btn {
     flex: 1; text-align: center; text-decoration: none;
@@ -90,6 +91,7 @@
   <div class="eyebrow">Nearest safe place</div>
   <h2 id="safeName">—</h2>
   <p id="safeMeta">—</p>
+  <p class="dir" id="safeDir"></p>
   <div class="row">
     <a class="btn" id="navBtn" href="#" target="_blank" rel="noopener">Navigate →</a>
     <button class="btn ghost" id="routeBtn" type="button">Hide route</button>

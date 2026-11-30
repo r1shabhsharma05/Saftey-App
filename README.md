@@ -624,7 +624,13 @@ This section is deliberately honest — a safety app must not oversell itself.
   the parent (`app/(tabs)/map.web.tsx`) fetches `/safe-places/predict`
   itself when its cache is empty and rides the places in `?places=`, because
   the sandboxed iframe's opaque origin cannot pass the backend CORS
-  allowlist.
+  allowlist. **Google-Maps-like feel (his order 30 Nov):** the page is
+  smooth (static deck layers are cached — only the pulsing halo rebuilds,
+  on a 100 ms tick, not 60×/s), the first view glides to fit the user +
+  the 5 nearest options on screen, places stay ranked nearest-first with
+  the route drawn to the nearest one, and the bottom card answers
+  "kidhar bhaagna hai" with a compass arrow + direction ("↗ Run
+  North-East — 191 m").
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.
