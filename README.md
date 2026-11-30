@@ -615,7 +615,10 @@ This section is deliberately honest — a safety app must not oversell itself.
   first, then the Overpass chain; the status line says which source served
   the pins ("via Google Places" / "via OpenStreetMap"), and cached / `?places=`
   data shows no source claim. Empty/unconfigured prediction falls through,
-  it never blanks the map.
+  it never blanks the map. The page's logic lives in external
+  `mobile-app/public/safe-map.js` (no inline script — the app CSP
+  `script-src 'self'` blocks inline scripts, which used to leave the map
+  stuck on its loading spinner).
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.
