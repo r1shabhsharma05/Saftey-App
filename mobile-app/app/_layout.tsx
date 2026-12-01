@@ -334,10 +334,14 @@ export default function RootLayout() {
 
     if (!session && inTabsGroup) {
       router.replace('/onboarding');
-    } else if (session && !inTabsGroup && segments[0] !== 'reset-password') {
+    } else if (session && !inTabsGroup && segments[0] !== 'reset-password' && segments[0] !== 'guardian') {
       // reset-password is exempt: a recovery link creates a session
       // BEFORE the user has typed the new password — bouncing to the
       // tabs here would make password reset impossible.
+      // guardian is exempt too: it is a top-level screen pushed from
+      // the home Guardian card while signed in — without this, the
+      // push lands and this effect instantly bounces back to /(tabs),
+      // so the card looks dead (no URL change, no error).
       router.replace('/(tabs)');
     } else if (!session && !inTabsGroup && !inAuthGroup) {
       router.replace('/onboarding');

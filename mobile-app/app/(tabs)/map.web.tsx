@@ -240,10 +240,10 @@ export default function SafeMapScreen() {
 }
 
 const styles = StyleSheet.create({
-  // Bottom padding lifts the iframe above the tab bar (B11): without
-  // it the bar covers the map page's bottom card, hiding Navigate /
-  // Hide route. 120px matches the other screens.
-  container: { flex: 1, backgroundColor: '#0c0c1d', paddingBottom: 120 },
+  // No bottom padding here — the tab layout's sceneStyle ends the
+  // scene at the bar's top edge (104 px), so the iframe already
+  // clears it. (B11's old 120 px lived here.)
+  container: { flex: 1, backgroundColor: '#0c0c1d' },
   center: { flex: 1, backgroundColor: '#0c0c1d', alignItems: 'center', justifyContent: 'center', padding: 24 },
   loadingText: { color: Theme.colors.onSurfaceVariant, marginTop: 12, fontSize: 14 },
   errorTitle: { color: '#fff', fontSize: 18, fontWeight: '700' },

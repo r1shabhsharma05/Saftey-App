@@ -23,6 +23,14 @@ export default function TabLayout() {
         // the navigator defaults lazy to true).
         lazy: false,
         tabBarStyle: styles.bar,
+        // The bar floats (position absolute, bottom 26 + height 78),
+        // so it overlays the screens — inset every scene by its full
+        // 104 px footprint, or content slides under it at every scroll
+        // position except scroll-end, where bottom padding alone can
+        // save it. Insetting the scene (not the content) ends each
+        // screen's scroll viewport at the bar's top edge, which fixes
+        // all tabs at once, including the map WebView.
+        sceneStyle: { paddingBottom: 104 },
         tabBarLabelStyle: styles.label,
         tabBarIconStyle: styles.icon,
       }}
@@ -46,6 +54,14 @@ export default function TabLayout() {
         name="map"
         options={{
           title: 'MAP',
+          // Per-screen lazy:false, not just screenOptions: the tab
+          // press looks the tab up in live routes and the placeholder
+          // is only converted by a PRELOAD dispatch, which fires when
+          // !(lazy ?? lazyByDefault) — and screenOptions lazy:false
+          // did not take effect live (1869173). The descriptor's own
+          // options are the link we could not verify statically, so
+          // set it where it definitely lands.
+          lazy: false,
           tabBarIcon: ({ color, focused }) => (
             <View style={[styles.iconOrb, focused && styles.iconOrbActive]}>
               <Ionicons name={focused ? 'map' : 'map-outline'} size={23} color={color} />
@@ -57,6 +73,8 @@ export default function TabLayout() {
         name="explore"
         options={{
           title: 'PROFILE',
+          // Per-screen lazy:false — same reason as MAP above.
+          lazy: false,
           tabBarIcon: ({ color, focused }) => (
             <View style={[styles.iconOrb, focused && styles.iconOrbActive]}>
               <Ionicons name={focused ? 'person' : 'person-outline'} size={23} color={color} />

@@ -648,8 +648,6 @@ export default function PremiumProfileScreen() {
             </Card>
           )}
         </View>
-
-        <View style={{ height: 110 }} />
       </ScrollView>
     </View>
   );

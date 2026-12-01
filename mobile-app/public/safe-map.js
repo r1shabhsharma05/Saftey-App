@@ -381,7 +381,10 @@
         getPosition: function (d) { return [d.lng, d.lat, (d.category === 'police' ? 320 : 200) + 30]; },
         getText: function (d) { return d.name; },
         getSize: 13, getColor: [244, 246, 251], getPixelOffset: [0, -10],
-        fontFamily: 'system-ui, sans-serif', characterSet: 'auto', pickable: false
+        fontFamily: 'system-ui, sans-serif', characterSet: 'auto', pickable: false,
+        // Dense centre: names print over each other — hide the
+        // overlapped ones instead of stacking them.
+        collisionEnabled: true
       }));
       // Route line to nearest safe place
       if (state.showRoute && state.route) {

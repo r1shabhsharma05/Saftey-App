@@ -2285,7 +2285,6 @@ export default function TacticalDashboard() {
           </View>
         )}
 
-        <View style={{ height: 110 }} />
       </ScrollView>
 
       {/* Loading overlay */}
@@ -2301,10 +2300,10 @@ export default function TacticalDashboard() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: Theme.colors.surface },
-  // The floating tab bar covers the bottom 104 px (bottom:26 +
-  // height:78) — without this inset the last rows sit under it
-  // even after scrolling to the end.
-  scrollContent: { paddingHorizontal: 20, paddingTop: 60, paddingBottom: 120 },
+  // Bottom breathing room only — the tab layout's sceneStyle already
+  // ends this scroll view at the bar's top edge (104 px), so no
+  // clearance padding is needed here.
+  scrollContent: { paddingHorizontal: 20, paddingTop: 60, paddingBottom: 20 },
   header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 },
   headerTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   brandTitle: { ...Theme.type.title2, fontSize: 23, color: Theme.colors.onSurface },

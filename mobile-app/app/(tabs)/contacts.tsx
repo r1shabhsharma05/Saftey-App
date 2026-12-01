@@ -428,5 +428,8 @@ const styles = StyleSheet.create({
   rowTextBox: { flex: 1 },
   rowName: { ...Theme.type.subhead, fontWeight: '600', fontSize: 14.5, color: Theme.colors.onSurface },
   rowPhone: { ...Theme.type.body, fontSize: 12, color: Theme.colors.onSurfaceVariant, marginTop: 2 },
-  saveBar: { paddingTop: 10, paddingBottom: 112 },
+  // Bottom breathing room only — the tab layout's sceneStyle ends the
+  // screen at the bar's top edge, so the old 112 px clearance for the
+  // floating bar is no longer needed.
+  saveBar: { paddingTop: 10, paddingBottom: 20 },
 });

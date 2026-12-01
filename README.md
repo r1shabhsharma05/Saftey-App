@@ -591,8 +591,11 @@ This section is deliberately honest — a safety app must not oversell itself.
 - **B10** — The background GPS refine now hands its fresh fix to the screen
   instead of only caching it (cold start with no cached fix sat on
   'Loading…' until the watch's first fix).
-- **B11** — Home scroll content clears the floating tab bar
-  (`paddingBottom: 120` for the 104 px it covers). Onboarding footer was
+- **B11** — Home scroll content clears the floating tab bar. Round 1
+  (`paddingBottom: 120` for the 104 px it covers) only protected
+  scroll-end; round 2 (2 Dec) insets every tab scene by the bar's full
+  footprint instead (see Navigation round 2 below), and the 120 px is
+  now 20 px of breathing room. Onboarding footer was
   already reachable via the E5 ScrollView at short viewports.
 - **B12** — Profile is stale-while-revalidate: the last cached row renders
   instantly, the network refreshes behind it (was 4 sequential calls,
@@ -639,9 +642,9 @@ This section is deliberately honest — a safety app must not oversell itself.
   deployment when triggered twice, so don't rely on it. After a push,
   confirm the deployment exists in the Vercel dashboard and the live
   bundle carries a unique string from the change before retesting.
-  The web tab container
-  also carries 120px bottom padding so the tab bar never covers the bottom
-  card. On web
+  The tab layout insets every scene by the bar's 104 px footprint, so
+  the map iframe already ends at the bar's top edge and the web tab
+  container carries no bottom padding. On web
   the parent (`app/(tabs)/map.web.tsx`) fetches `/safe-places/predict`
   itself when its cache is empty and rides the places in `?places=`, because
   the sandboxed iframe's opaque origin cannot pass the backend CORS
@@ -689,7 +692,33 @@ This section is deliberately honest — a safety app must not oversell itself.
   score) plus Open in Google Maps. Home scroll content already carried
   the map tab's `paddingBottom: 120` plus a 110 px spacer, so no padding
   change was needed there; the reported bottom-nav overlap is to be
-  re-checked in the browser retest.
+  re-checked in the browser retest. **Navigation round 2 (2 Dec):** the
+  retest (00:15–00:21 IST) showed the round-1 padding only protects
+  scroll-end — at every other scroll position content slides under the
+  translucent bar ("Arrive in" chips, "Start journey", "Police nearby"
+  all half-covered; at scroll-end a large empty gap sat above the nav).
+  The bar now occupies real layout space: the tab layout insets every
+  scene by the bar's full footprint (`sceneStyle: { paddingBottom: 104 }`
+  — bottom 26 + height 78), so each screen's scroll viewport ends at
+  the bar's top edge and content can never sit under it at any scroll
+  position. The per-screen 120 px padding + 110 px spacers (home,
+  profile, map web, contacts save bar) were removed as redundant.
+  Map place-name labels now use TextLayer `collisionEnabled` so dense-
+  centre names no longer print over each other. **Navigation round 3
+  (2 Dec):** the round-1 `lazy: false` did not fix the dead tabs, and
+  diagnosis split the failure in two. (1) PROVEN — the Guardian card
+  was navigate-then-bounce: the press fired and `router.push('/guardian')`
+  succeeded, but the root layout's auth effect bounced any signed-in
+  user back to `/(tabs)` because `/guardian` is a top-level route and
+  only `reset-password` was exempt. `guardian` is now exempt alongside
+  it. (2) UNPROVEN — MAP/PROFILE tab dispatch still drops the press
+  after it reaches the button; best suspect is `lazy: false` in
+  `screenOptions` not reaching the placeholder descriptors' options,
+  so it is now set per-screen on MAP and PROFILE as well. React
+  Compiler was ruled out (it runs on working auth screens too, and
+  the tab button in node_modules is never compiled yet is dead), and
+  no invisible overlay was found. Local only, not yet live-verified
+  in the browser retest.
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.
