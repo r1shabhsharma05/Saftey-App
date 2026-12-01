@@ -220,21 +220,24 @@
     var userLat = input.lat, userLng = input.lng;
     var fixAgeMs = input.fixAgeMs || -1; // P1: -1 = no stamp (fresh or default centre)
 
-    // Same-origin worker (P2): the vendored UMD bundle spawns its tile
-    // worker from a Blob URL by default, and Chrome blocks Blob-URL
-    // workers from this page's sandboxed iframe (opaque origin), so
-    // vector tiles never parsed and the basemap stayed black. The
-    // 5.7.0 CSP worker file is the same release's worker as a plain
-    // classic script — same-origin, no blob — so point at it before
-    // the first Map. If it still fails, the raster fallback below
-    // keeps the map usable instead of black.
-    if (typeof maplibregl.setWorkerUrl === 'function') {
-      maplibregl.setWorkerUrl('vendor/maplibre-gl-csp-worker.js');
-    }
+    // The sandboxed iframe (the app's MAP tab) has an opaque origin,
+    // and MapLibre creates its tile workers synchronously inside
+    // `new Map()` (Style -> Dispatcher -> acquire -> new Worker).
+    // Pointing the worker at a same-origin file (f637311) throws
+    // SecurityError there — an https URL is never same-origin
+    // with an opaque origin — so init died before the map existed and
+    // the 10 s watchdog reported a total failure. The default Blob-URL
+    // worker is same-opaque-origin, so it constructs fine, but vector
+    // tiles never parsed from it in the sandbox (black basemap, 30 Nov)
+    // — so the embedded view uses Esri raster directly, as before
+    // (979661a). No setWorkerUrl call: the Blob worker is the default
+    // and already parses vector tiles off-thread on the top-level view.
+    var embedded = window.self !== window.top;
     // Esri raster basemap — keyless, dark theme, real tiles verified.
-    // Fallback only now: vector is tried first in both views (CARTO
-    // raster tiles return an "API KEY REQUIRED" error tile with no key,
-    // verified 30 Nov 21:53, so raster means Esri, never CARTO).
+    // The embedded view uses it directly; the top-level view tries the
+    // CARTO vector style first and falls back to it below (CARTO raster
+    // returns an "API KEY REQUIRED" error tile with no key, verified
+    // 30 Nov 21:53, so raster means Esri, never CARTO).
     var rasterStyle = {
       version: 8,
       sources: { esri: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], tileSize: 256, attribution: 'Esri, HERE, Garmin, © OpenStreetMap contributors' } },
@@ -242,7 +245,7 @@
     };
     var map = new maplibregl.Map({
       container: 'map',
-      style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      style: embedded ? rasterStyle : 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
       center: [userLng, userLat],
       zoom: 15,
       pitch: 60,

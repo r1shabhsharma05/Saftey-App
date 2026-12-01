@@ -655,10 +655,13 @@ This section is deliberately honest — a safety app must not oversell itself.
   waits on a fresh GPS fix — it paints immediately from the cached
   last-known fix (`getFastFix`, age stamped as `fixAgeMs` and shown in
   the status line when over a minute old) and refines when the real fix
-  lands; the MapLibre tile worker is self-hosted
-  (`public/vendor/maplibre-gl-csp-worker.js`, 5.7.0, same-origin via
-  `setWorkerUrl`) so vector tiles parse in the sandboxed iframe, with
-  Esri raster as a 12 s fallback; hashed chunks (`/_expo/static/`,
+  lands; the self-hosted MapLibre worker (`setWorkerUrl`, f637311) was
+  reverted the same day — MapLibre creates its tile workers
+  synchronously inside `new Map()`, and an https worker URL throws
+  SecurityError from the sandboxed iframe's opaque origin, killing
+  init before the map existed (10 s watchdog, total failure). The
+  embedded view is back on Esri raster directly, the top-level view
+  keeps the vector style with Esri raster as a 12 s fallback; hashed chunks (`/_expo/static/`,
   `/assets/`) are `Cache-Control: immutable`; the map route and
   `RouteMap` load lazily; home/profile render from cache while the
   network refreshes behind; `/route` responses are cached per 100 m
