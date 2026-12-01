@@ -68,8 +68,8 @@ import SectionHeader from '../../components/ui/SectionHeader';
 import SafeHubCard from '../../components/ui/SafeHubCard';
 import PoliceStationCard from '../../components/ui/PoliceStationCard';
 
-// P4: the route map pulls @rnmapbox/maps — it loads only when a route
-// is ready to show, not in the home entry chunk.
+// P4: the route card loads only when a route is ready to show,
+// not in the home entry chunk.
 const RouteMap = lazy(() => import('../../components/RouteMap'));
 
 // Backend URL comes from EXPO_PUBLIC_BACKEND_URL (see .env.example).
@@ -2178,7 +2178,6 @@ export default function TacticalDashboard() {
                 }
               >
                 <RouteMap
-                  coordinates={route.coordinates}
                   distanceM={route.distanceM}
                   durationS={route.durationS}
                   destinationName={routePlace.name}

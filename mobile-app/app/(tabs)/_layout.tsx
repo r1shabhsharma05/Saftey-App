@@ -15,6 +15,13 @@ export default function TabLayout() {
         tabBarActiveTintColor: Theme.colors.primary,
         tabBarInactiveTintColor: Theme.colors.onSurfaceVariant,
         headerShown: false,
+        // Unvisited tabs exist only as placeholder routes, and the
+        // tab press looks the tab up in the live routes and silently
+        // does nothing when it is absent — so preload every tab on
+        // mount, or taps on MAP/PROFILE never switch (expo-router
+        // 58.0.31 preloads only when !(lazy ?? lazyByDefault), and
+        // the navigator defaults lazy to true).
+        lazy: false,
         tabBarStyle: styles.bar,
         tabBarLabelStyle: styles.label,
         tabBarIconStyle: styles.icon,

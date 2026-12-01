@@ -679,7 +679,17 @@ This section is deliberately honest — a safety app must not oversell itself.
   and always refresh `/safe-places/predict` behind the first paint, and
   parent-fetched predict pins now carry their provenance
   (`placesSource=google-places`, allowlisted) so embedded and standalone
-  agree on source and count.
+  agree on source and count. **Navigation round (1 Dec):** the dead tab
+  bar was expo-router 58.0.31's placeholder routes — unvisited tabs have
+  no live route, so a tap looks the tab up, finds nothing, and silently
+  does nothing; `lazy: false` in the tab `screenOptions` preloads every
+  tab on mount. The home "Route to safety" card no longer shows a dead
+  Mapbox box (no token was ever configured, and the native SDK does not
+  run on web) — it shows the route text (distance · duration, safety
+  score) plus Open in Google Maps. Home scroll content already carried
+  the map tab's `paddingBottom: 120` plus a 110 px spacer, so no padding
+  change was needed there; the reported bottom-nav overlap is to be
+  re-checked in the browser retest.
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.
