@@ -767,7 +767,30 @@ This section is deliberately honest — a safety app must not oversell itself.
   a visible focus ring proves the node was alive — the total deadness
   matches the lost-connection automation failure, so no GPS change was
   made; the retest protocol is to re-query elements before each tap
-  and let GPS settle first.
+  and let GPS settle first. **Navigation round 6 (2 Dec):** the clean
+  retest (zero connection_lost) split the result: /profile, chips,
+  quick action, back arrow and labels all PASS, but MAP/PROFILE tabs
+  are still dead from every screen while GUARDIAN (default path) works
+  first tap. Diagnosis, proven in vendored expo-router 58.0.31: the
+  round-5 parent dispatch was UNTARGETED, and findActionHandler walks
+  UP only from the origin (the Stack), which owns no 'map'/'explore'
+  route, so the action died unhandled in production with no log — and
+  preventDefault had already killed the working default path. The
+  TopTabs precedent actually dispatches on the owning navigator, not
+  the parent. The fix targets both actions at the Tabs navigator
+  (`target: navigation.getState().key`): each tabPress now dispatches
+  a synchronous PRELOAD (creates the route if it is still a
+  placeholder cold — NAVIGATE-to-missing-route is a silent no-op)
+  then a NAVIGATE, both via the parent's dispatchSync as transport,
+  and preventDefault runs only after both land, so a throw falls back
+  to the default tab press. Removing the listeners alone was rejected:
+  the default path was the original cold-start failure (the queued
+  PRELOAD can be parked/discarded behind the sign-in replace), so the
+  sync PRELOAD in the press itself closes the cold window. Two items
+  noted for the smooth-map work, not fixed here: returning home
+  pre-selects DISPANSERY + "25 min" with no input, and one zoom level
+  deeper the basemap tiles fail ("Map data not yet available") with
+  very low-contrast labels.
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.

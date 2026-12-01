@@ -57,26 +57,31 @@ export default function TabLayout() {
           // WHY: the default tab press only enqueues a queued NAVIGATE,
           // and on a cold start that intent can sit behind a still-pending
           // navigation (lazy layout chunks / session redirect) while the
-          // tab stays put — the first tap is silently lost and only a
-          // later tap lands. Navigating synchronously here bypasses the
-          // routing queue, so the first tap switches tabs even before the
-          // queued preload has turned the placeholder into a live route.
-          // The sync dispatch must run on the PARENT navigator, not on
-          // this screen's navigation: lazy:false preloads every tab on
-          // mount, and preloaded routes keep isPreloaded:true, whose
-          // per-screen dispatchSync silently drops the action in
-          // production (no error, no log) — calling it here made every
-          // tab tap dead. The parent's dispatchSync is ungated, and with
-          // no origin key the action resolves to the deepest focused
-          // navigator, i.e. this tabs router. If no parent dispatch
-          // exists, don't preventDefault — let the default tab press run.
+          // tab stays put — the first tap is silently lost. So navigate
+          // synchronously here. Two details matter, both proven in
+          // vendored expo-router 58.0.31: (a) the action must be TARGETED
+          // at this Tabs navigator — an untargeted NAVIGATE dispatched on
+          // the parent (root Stack) is resolved by walking UP from the
+          // Stack, which owns no 'map' route, so it dies unhandled
+          // (round 5 dispatched untargeted and killed every tab tap);
+          // (b) PRELOAD first — cold, the route is still a placeholder
+          // in raw state and NAVIGATE-to-missing-route is a silent
+          // no-op, so create it synchronously in the same tap, then
+          // navigate; PRELOAD is idempotent when the route exists.
+          // preventDefault only after both dispatches land, so a throw
+          // falls back to the default tab press instead of a dead tap.
           tabPress: (e) => {
             const parent = navigation.getParent() as unknown as
               | { dispatchSync: (action: NavigationAction) => void }
               | undefined;
-            if (parent?.dispatchSync) {
+            if (!parent?.dispatchSync) return;
+            try {
+              const tabsKey = navigation.getState().key;
+              parent.dispatchSync({ type: 'PRELOAD', payload: { name: 'map' }, target: tabsKey });
+              parent.dispatchSync({ ...CommonActions.navigate('map'), target: tabsKey });
               e.preventDefault();
-              parent.dispatchSync(CommonActions.navigate('map'));
+            } catch {
+              // Fall through: the default tab press runs.
             }
           },
         })}
@@ -103,15 +108,23 @@ export default function TabLayout() {
           // WHY: same cold-start queued-intent loss as MAP above — the
           // first PROFILE tap can land while the router is still working
           // through deferred navigation and never switch tabs. Same
-          // parent-navigator dispatch as MAP: the screen's own
-          // dispatchSync is a silent no-op while the route is preloaded.
+          // targeted sync dispatch as MAP: PRELOAD then NAVIGATE, both
+          // targeted at this Tabs navigator via the parent's dispatchSync
+          // (the screen's own dispatchSync is a silent no-op while the
+          // route is preloaded; an untargeted parent dispatch dies at
+          // the Stack, which owns no 'explore' route).
           tabPress: (e) => {
             const parent = navigation.getParent() as unknown as
               | { dispatchSync: (action: NavigationAction) => void }
               | undefined;
-            if (parent?.dispatchSync) {
+            if (!parent?.dispatchSync) return;
+            try {
+              const tabsKey = navigation.getState().key;
+              parent.dispatchSync({ type: 'PRELOAD', payload: { name: 'explore' }, target: tabsKey });
+              parent.dispatchSync({ ...CommonActions.navigate('explore'), target: tabsKey });
               e.preventDefault();
-              parent.dispatchSync(CommonActions.navigate('explore'));
+            } catch {
+              // Fall through: the default tab press runs.
             }
           },
         })}
