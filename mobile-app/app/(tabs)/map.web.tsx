@@ -17,6 +17,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { Theme } from '@/constants/theme';
 import { getBackendUrl } from '@/utils/backendUrl';
+import { calculateDistance } from '@/utils/escapeLogic';
 import { getFastFix } from '@/utils/location';
 
 const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map.html';
@@ -83,24 +84,48 @@ export default function SafeMapScreen() {
         fixAgeMs = Date.now() - fast.timestamp;
       }
 
+      // The cache is a bare array — no location, no timestamp — so it
+      // can be pins fetched somewhere else entirely (1 Dec retest:
+      // 48 cached pins, nearest 111.8 km from the centre, so the
+      // viewport held no columns). The writer only queries police
+      // within 20 km and the rest within 10 km, so a genuine cache
+      // for THIS centre always has a pin within 20 km; a nearest pin
+      // farther out proves the cache belongs to another place. Drop
+      // it and let the predict fetch below supply live pins for this
+      // centre instead of drawing columns a hundred kilometres away.
+      const MAX_CACHE_DISTANCE_M = 20_000;
+      if (places.length > 0) {
+        const nearestM = Math.min(
+          ...places.map((p) => calculateDistance(lat, lng, p.lat, p.lng))
+        );
+        if (nearestM > MAX_CACHE_DISTANCE_M) places = [];
+      }
+
       if (cancelled) return;
       const params = `lat=${lat}&lng=${lng}${fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : ''}`;
-      const buildUrl = (pls: MapPlace[]) =>
+      // Provenance rides with the pins: predict pins are labelled
+      // 'via Google Places' by the page; cache pins stay unverified.
+      const buildUrl = (pls: MapPlace[], source?: 'google-places') =>
         pls.length > 0
-          ? `${base}?${params}&places=${encodeURIComponent(JSON.stringify(pls))}`
+          ? `${base}?${params}&places=${encodeURIComponent(JSON.stringify(pls))}${source === 'google-places' ? '&placesSource=google-places' : ''}`
           : `${base}?${params}`;
       // Paint now with whatever we have (cached places or none) —
       // the predict fetch below must not hold the first paint hostage.
       setMapUrl(buildUrl(places));
 
-      // Empty cache: fetch the places ourselves and ride them in the URL.
-      // The iframed page cannot do this fetch — its sandboxed opaque
-      // origin fails the backend CORS allowlist, so a first-run web map
-      // used to show "Safe places unavailable". The parent runs on the
-      // real origin, so the same call succeeds here. Runs behind the
-      // first paint; the URL updates once when places land (one iframe
-      // reload — the page's own self-fetch is the fallback if this fails).
-      if (places.length === 0) {
+      // Always fetch the prediction behind the first paint. The
+      // standalone page runs this same predict-first chain itself,
+      // while the cache above is Overpass data (up to 50 pins, never
+      // from a live lookup at this centre), so fetching only on an
+      // empty cache left the embedded view showing a different source
+      // and count (48 unverified) from the standalone (20 via Google
+      // Places). The parent fetches because the iframed page cannot:
+      // its sandboxed opaque origin fails the backend CORS allowlist.
+      // On success the URL updates once with the live pins (one
+      // iframe reload); on failure the painted cache — or the page's
+      // honest "unavailable" status — stays, a failed refresh never
+      // blanks the map.
+      {
         try {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 15000);
@@ -137,12 +162,13 @@ export default function SafeMapScreen() {
                     category: typeof q.category === 'string' ? q.category : undefined,
                   };
                 });
-              if (fetched.length > 0 && !cancelled) setMapUrl(buildUrl(fetched));
+              if (fetched.length > 0 && !cancelled) setMapUrl(buildUrl(fetched, 'google-places'));
             }
           }
         } catch {
-          // Predict unavailable — the URL carries lat/lng only and the
-          // map page shows its honest "unavailable" status.
+          // Predict unavailable — the painted URL (cached pins, or
+          // lat/lng only) stays and the map page shows its honest
+          // status; a failed refresh never blanks the map.
         }
       }
     };

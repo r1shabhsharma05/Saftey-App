@@ -665,7 +665,21 @@ This section is deliberately honest — a safety app must not oversell itself.
   `/assets/`) are `Cache-Control: immutable`; the map route and
   `RouteMap` load lazily; home/profile render from cache while the
   network refreshes behind; `/route` responses are cached per 100 m
-  grid for 5 min like `/predict`.
+  grid for 5 min like `/predict`. **Retest fixes (1 Dec):** home no longer waits on the
+  permission prompt — the GPS watch starts first (permission raced against
+  10 s, watch starts anyway) so taps respond 1–2 s after login; the
+  standalone map's stock GeolocateControl is gone (it fitBounds to the
+  fix's accuracy circle and fought the app's own flyTo — the 12 s white
+  blank + Delhi→Mathura drift) — a plain locate button now only fetches
+  coords, fixes coarser than 5 km are rejected with an honest status
+  line, and the camera never yanks after the user pans; a failed map
+  construction fails loudly with the real error + Try again instead of
+  the silent 10 s watchdog; the map tabs drop a stale-location places
+  cache (nearest pin >20 km from the centre proves it belongs elsewhere)
+  and always refresh `/safe-places/predict` behind the first paint, and
+  parent-fetched predict pins now carry their provenance
+  (`placesSource=google-places`, allowlisted) so embedded and standalone
+  agree on source and count.
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.

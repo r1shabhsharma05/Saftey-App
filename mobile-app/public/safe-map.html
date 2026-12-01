@@ -53,6 +53,7 @@
     border-radius: 12px; padding: 11px 0; border: 0;
   }
   .btn.ghost { background: rgba(255,255,255,0.08); color: var(--text); border: 1px solid var(--border); }
+  #error .btn { flex: none; padding: 11px 28px; margin-top: 18px; cursor: pointer; font: inherit; }
   .legend {
     right: 12px; top: 200px;
     background: var(--surface); border: 1px solid var(--border);
@@ -100,7 +101,7 @@
 </div>
 
 <div id="loading"><div class="spinner"></div><p>Loading 3D map…</p></div>
-<div id="error"><h2>Map failed to load</h2><p id="errorMsg">Check your connection and try again.</p></div>
+<div id="error"><h2>Map failed to load</h2><p id="errorMsg">Check your connection and try again.</p><button class="btn ghost" id="retryBtn" type="button">Try again</button></div>
 
 <!-- Map libraries self-hosted (vendor/) instead of unpkg CDN: same-origin
      from Vercel edge, no extra DNS/TLS handshake, and a CDN stall can no

@@ -3,6 +3,8 @@ import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Platform, StyleSheet, Text, View } from 'react-native';
 import type { WebView as WebViewType } from 'react-native-webview';
 import { Theme } from '@/constants/theme';
+import { getBackendUrl } from '@/utils/backendUrl';
+import { calculateDistance } from '@/utils/escapeLogic';
 import { getFastFix } from '@/utils/location';
 
 // P4: the WebView (react-native-webview) is not in the entry chunk —
@@ -19,6 +21,7 @@ const WebView = lazy(() =>
  * be opened directly in a browser for verification.
  */
 const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map.html';
+const MAX_URL_PLACES = 50;
 
 export default function SafeMapScreen() {
   const [mapUrl, setMapUrl] = useState<string | null>(null);
@@ -41,7 +44,9 @@ export default function SafeMapScreen() {
         const cached = await AsyncStorage.getItem('safePlacesCache');
         if (cached) places = JSON.parse(cached);
       } catch {
-        // Cache is optional — the map page fetches Overpass itself.
+        // Cache is optional — without it the page runs its own
+        // predict-first fetch (it only skips that when injected
+        // places are present).
       }
 
       // P1: same as map.web.tsx — cached fix first, never await a
@@ -54,12 +59,98 @@ export default function SafeMapScreen() {
         fixAgeMs = Date.now() - fast.timestamp;
       }
 
+      // Same stale-location guard as map.web.tsx: the cache carries
+      // no location, and the writer only queries police within 20 km
+      // and the rest within 10 km, so a nearest pin farther than
+      // 20 km proves the pins belong to another place (1 Dec retest:
+      // 48 cached pins, nearest 111.8 km from the centre, so the
+      // viewport held no columns). Drop them instead of drawing
+      // columns a hundred kilometres away.
+      const MAX_CACHE_DISTANCE_M = 20_000;
+      if (Array.isArray(places) && places.length > 0) {
+        const usable = places.filter(
+          (p): p is { lat: number; lng: number } =>
+            !!p &&
+            typeof (p as { lat?: unknown }).lat === 'number' &&
+            typeof (p as { lng?: unknown }).lng === 'number'
+        );
+        const nearestM =
+          usable.length > 0
+            ? Math.min(...usable.map((p) => calculateDistance(lat, lng, p.lat, p.lng)))
+            : Infinity;
+        if (nearestM > MAX_CACHE_DISTANCE_M) places = [];
+      }
+
       // Pass location in the URL too, so the map centers correctly even if
       // JS injection is unsupported on a platform.
-      setMapUrl(`${base}?lat=${lat}&lng=${lng}${fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : ''}`);
+      const params = `lat=${lat}&lng=${lng}${fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : ''}`;
+      // Provenance rides with the pins: predict pins are labelled
+      // 'via Google Places' by the page; cache pins stay unverified.
+      const buildUrl = (pls: unknown[], source?: 'google-places') =>
+        Array.isArray(pls) && pls.length > 0
+          ? `${base}?${params}&places=${encodeURIComponent(JSON.stringify(pls.slice(0, MAX_URL_PLACES)))}${source === 'google-places' ? '&placesSource=google-places' : ''}`
+          : `${base}?${params}`;
+      setMapUrl(buildUrl(places));
       setInjectedJs(
         `window.SAFELIFE_DATA = ${JSON.stringify({ lat, lng, places })}; true;`
       );
+
+      // Injected pins short-circuit the page's own fetch — it never
+      // runs its predict-first chain when SAFELIFE_DATA carries
+      // places — so without this the native tab would keep showing
+      // stale Overpass pins while the standalone page shows live
+      // Google Places pins. Fetch the prediction behind the first
+      // paint and reload once with the live pins; the URL and the
+      // injected data carry the same list, because the page reads
+      // the injected data first. On failure the painted pins stay —
+      // a failed refresh never blanks the map.
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        const res = await fetch(
+          `${getBackendUrl()}/safe-places/predict?lat=${lat}&lng=${lng}`,
+          { signal: controller.signal }
+        );
+        clearTimeout(timer);
+        if (res.ok) {
+          const data: unknown = await res.json();
+          const list = (data as { places?: unknown })?.places;
+          if (Array.isArray(list)) {
+            const fetched = list
+              .filter(
+                (p) =>
+                  p &&
+                  typeof (p as { lat?: unknown }).lat === 'number' &&
+                  typeof (p as { lng?: unknown }).lng === 'number'
+              )
+              .slice(0, MAX_URL_PLACES)
+              .map((p) => {
+                const q = p as {
+                  id?: string | number;
+                  lat: number;
+                  lng: number;
+                  name?: unknown;
+                  category?: unknown;
+                };
+                return {
+                  id: q.id ?? `${q.lat},${q.lng}`,
+                  lat: q.lat,
+                  lng: q.lng,
+                  name: typeof q.name === 'string' ? q.name : undefined,
+                  category: typeof q.category === 'string' ? q.category : undefined,
+                };
+              });
+            if (fetched.length > 0) {
+              setMapUrl(buildUrl(fetched, 'google-places'));
+              setInjectedJs(
+                `window.SAFELIFE_DATA = ${JSON.stringify({ lat, lng, places: fetched, source: 'google-places' })}; true;`
+              );
+            }
+          }
+        }
+      } catch {
+        // Predict unavailable — the painted pins stay.
+      }
     };
 
     setup();

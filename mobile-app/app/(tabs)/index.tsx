@@ -335,6 +335,15 @@ export default function TacticalDashboard() {
           /* cache is best-effort */
         }
 
+        // GPS first, before the battery/profile work below: the watch
+        // is the only way off 'Loading...' on web (no cross-reload
+        // fix cache there — SecureStore is memory-only on web), and
+        // it used to sit last behind unbounded Supabase awaits, so a
+        // stalled profile fetch left the card on 'Loading...' for the
+        // whole session. It manages its own errors, so it runs
+        // un-awaited (same as the foreground-restart call below).
+        void startLocationWatch();
+
         // getBatteryLevelAsync returns -1 on devices/emulators where
         // the battery API is unsupported — Math.round(-1 * 100) put
         // "Battery: -100%" into SOS messages. Clamp unknowns to 0.
@@ -423,7 +432,6 @@ export default function TacticalDashboard() {
           }
         }
 
-        await startLocationWatch();
       } catch (err) {
         console.log('Setup error:', err);
       }
@@ -575,14 +583,37 @@ export default function TacticalDashboard() {
    * surface via `locationError` in the Live Location card.
    */
   const startLocationWatch = async () => {
-    const { status: permissionStatus, canAskAgain } = await Location.requestForegroundPermissionsAsync();
-    if (permissionStatus !== 'granted') {
+    // The permission request is the one await in the home mount chain
+    // with no timeout of its own: on web it bottoms out in
+    // navigator.geolocation.getCurrentPosition with no timeout, which
+    // never calls back when the browser's location service is
+    // unavailable — the watch below then never starts and the card
+    // sits on 'Loading...' forever. Race it against 10 s and start
+    // the watch anyway: the watch prompts for permission itself on
+    // web, and rejects without permission on native (caught below).
+    // A rejection (no permissions API in the browser) is the same
+    // unknown state, not a denial — only a definitive non-granted
+    // answer returns early with the guidance message.
+    const pendingPermission = Location.requestForegroundPermissionsAsync().catch(() => null);
+    const permission = await Promise.race([
+      pendingPermission,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 10000)),
+    ]);
+    if (permission && permission.status !== 'granted') {
       setLocationError(
-        canAskAgain
+        permission.canAskAgain
           ? 'Location permission is off. SafeLife needs your location for SOS alerts and nearby safe places.'
           : 'Location permission is permanently off. Enable it for SafeLife in Settings to use SOS.'
       );
       return;
+    }
+    // Timed out, not denied: the answer may still land later (slow
+    // answer on the system dialog) — start the watch then, if the
+    // attempt below already failed for want of permission.
+    if (!permission) {
+      void pendingPermission.then((late) => {
+        if (late && late.status === 'granted' && !locSubRef.current) void startLocationWatch();
+      });
     }
     setLocationError(null);
 

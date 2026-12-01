@@ -72,7 +72,10 @@
     if (injected && isFinite(Number(injected.lat)) && isFinite(Number(injected.lng))) {
       var injLat = Number(injected.lat), injLng = Number(injected.lng);
       if (validCoords(injLat, injLng)) {
-        return { lat: injLat, lng: injLng, places: validatePlaces(injected.places), source: 'data' };
+        // Provenance from the parent (M-01: allowlist — only the exact
+        // 'google-places' value is trusted; anything else stays unverified).
+        var injSrc = injected.source === 'google-places' ? 'google-places' : null;
+        return { lat: injLat, lng: injLng, places: validatePlaces(injected.places), source: 'data', placesSource: injSrc };
       }
     }
     try {
@@ -85,9 +88,12 @@
           catch (e) { places = null; } // malformed JSON is no places, never a crash
         }
         // P1: fixAgeMs stamps how stale the seed fix is, so the page
-        // never mistakes a cached fix for a fresh one.
+        // never mistakes a cached fix for a fresh one. placesSource
+        // carries the pins' provenance from the parent (allowlist —
+        // only 'google-places' is trusted; anything else is unverified).
         var fixAge = parseInt(q.get('fixAgeMs'), 10);
-        return { lat: lat, lng: lng, places: places, source: 'params', fixAgeMs: (isFinite(fixAge) && fixAge >= 0) ? fixAge : -1 };
+        var ps = q.get('placesSource');
+        return { lat: lat, lng: lng, places: places, source: 'params', fixAgeMs: (isFinite(fixAge) && fixAge >= 0) ? fixAge : -1, placesSource: ps === 'google-places' ? 'google-places' : null };
       }
     } catch (e) { /* fall through */ }
     return { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng, places: null, source: 'default' };
@@ -277,15 +283,49 @@
     // invisible and unclickable. Legend moved down to clear them.
     map.addControl(new maplibregl.AttributionControl({ compact: true }), 'top-right');
     map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
-    // "Locate me" button (top-right): re-centres on the user's real
-    // position on demand. Its own dot/circle are hidden — the page draws
-    // its own pulsing user dot; the control only supplies the coords.
-    var geoControl = new maplibregl.GeolocateControl({
-      positionOptions: { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 },
-      trackUserLocation: false, showUserLocation: false, showAccuracyCircle: false
+    // "Locate me" button (top-right): a plain button, not the stock
+    // GeolocateControl — the stock control moves the camera itself on
+    // every fix (fitBounds to the fix's accuracy circle), so a coarse
+    // fix zoomed the map out to unloaded tiles and then our own flyTo
+    // fought it back to the wrong city. This button only fetches the
+    // coords; the single camera move lives in setUserLocation, gated
+    // on accuracy by locateMe. Same stock icon classes, so it looks
+    // identical. The page draws its own pulsing user dot.
+    var locateBtn = document.createElement('button');
+    locateBtn.type = 'button';
+    locateBtn.className = 'maplibregl-ctrl-geolocate';
+    locateBtn.title = 'Find my location';
+    locateBtn.setAttribute('aria-label', 'Find my location');
+    var locateIcon = document.createElement('span');
+    locateIcon.className = 'maplibregl-ctrl-icon';
+    locateBtn.appendChild(locateIcon);
+    locateBtn.addEventListener('click', function () { locateMe(true); });
+    map.addControl({
+      onAdd: function () {
+        var group = document.createElement('div');
+        group.className = 'maplibregl-ctrl maplibregl-ctrl-group';
+        group.appendChild(locateBtn);
+        return group;
+      },
+      onRemove: function () { locateBtn.remove(); }
+    }, 'top-right');
+
+    // The automatic fix can land seconds after load; if the user has
+    // already panned away, it must not yank the camera back.
+    // (Programmatic moves carry no originalEvent, so only real
+    // user input sets this.)
+    var userMoved = false;
+    map.on('movestart', function (e) { if (e && e.originalEvent) userMoved = true; });
+
+    // A lost GL context blanks the canvas with no message; MapLibre
+    // restores it on its own, but say so in the status line so the
+    // next retest can tell a context loss from a tile/style failure.
+    map.on('webglcontextlost', function () {
+      document.getElementById('status').textContent = 'Map graphics interrupted — restoring…';
     });
-    map.addControl(geoControl, 'top-right');
-    geoControl.on('geolocate', function (e) { setUserLocation(e.coords.latitude, e.coords.longitude); });
+    map.on('webglcontextrestored', function () {
+      document.getElementById('status').textContent = 'Map restored';
+    });
 
     // 3D buildings from the basemap's Protomaps source (best effort).
     map.on('style.load', function () {
@@ -423,7 +463,7 @@
         'https://www.google.com/maps/dir/?api=1&destination='
         + encodeURIComponent(place.lat) + ',' + encodeURIComponent(place.lng);
       document.getElementById('safeCard').classList.remove('hidden');
-      document.getElementById('status').textContent = state.places.length + ' safe places nearby' + placesSourceLabel() + fixAgeLabel();
+      document.getElementById('status').textContent = state.places.length + ' safe places nearby' + placesSourceLabel() + fixAgeLabel() + rejectedFixNote;
     }
 
     function loadRoute(place) {
@@ -512,7 +552,7 @@
           userLat = Number(d.lat); userLng = Number(d.lng);
           map.flyTo({ center: [userLng, userLat], zoom: 15 });
           var places = validatePlaces(d.places);
-          if (places) { placesSource = 'unverified'; cachedAgeMs = null; applyPlaces(places); }
+          if (places) { placesSource = d.source === 'google-places' ? 'google-places' : 'unverified'; cachedAgeMs = null; applyPlaces(places); }
         }
       } catch (err) { /* ignore malformed messages */ }
     });
@@ -556,6 +596,46 @@
         });
     }
 
+    // A fix coarser than this is a wrong city, not a position:
+    // desktop Chrome's network location can report a fix ~150 km off
+    // (Delhi user, Mathura fix) with a huge accuracy radius, and
+    // accepting it yanks the camera there and reloads places for the
+    // wrong place. Rejected fixes leave the camera alone and say so.
+    var GEO_MAX_ACCURACY_M = 5000;
+    var rejectedFixNote = '';
+    function fmtAccuracy(m) {
+      return m >= 1000 ? Math.round(m / 1000) + ' km' : Math.round(m) + ' m';
+    }
+    function locateMe(manual) {
+      if (!navigator.geolocation) {
+        if (manual) document.getElementById('status').textContent = 'Location not available on this device';
+        return;
+      }
+      locateBtn.classList.add('maplibregl-ctrl-geolocate-waiting');
+      navigator.geolocation.getCurrentPosition(
+        function (pos) {
+          locateBtn.classList.remove('maplibregl-ctrl-geolocate-waiting');
+          var acc = pos.coords && isFinite(pos.coords.accuracy) ? pos.coords.accuracy : Infinity;
+          if (acc > GEO_MAX_ACCURACY_M) {
+            rejectedFixNote = ' · location too imprecise (±' + fmtAccuracy(acc) + ')';
+            document.getElementById('status').textContent =
+              'Location too imprecise (±' + fmtAccuracy(acc) + ') — keeping current view';
+            return;
+          }
+          rejectedFixNote = '';
+          // Automatic fix only: never yank the camera after the user
+          // has panned away from the default view.
+          if (!manual && userMoved) return;
+          setUserLocation(pos.coords.latitude, pos.coords.longitude);
+        },
+        function () {
+          locateBtn.classList.remove('maplibregl-ctrl-geolocate-waiting');
+          if (manual) document.getElementById('status').textContent = 'Couldn’t get your location — keeping current view';
+        },
+        { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+      );
+    }
+
     // Move the map + user dot + places to a new position (geolocation,
     // "locate me" button). Rendered immediately; places reload for it.
     function setUserLocation(lat, lng) {
@@ -568,8 +648,11 @@
     if (input.places && input.places.length) {
       // ?places= transport (the app's 1–2 s fast-paint path): kept, but
       // the pins are validated at parse time and labelled unverified
-      // (M-01) — a crafted link can no longer pass as a live lookup.
-      placesSource = 'unverified';
+      // (M-01) — a crafted link can no longer pass as a live lookup —
+      // unless the parent proved provenance (placesSource=google-places,
+      // allowlisted in readInput), in which case the honest label is
+      // 'via Google Places'.
+      placesSource = input.placesSource === 'google-places' ? 'google-places' : 'unverified';
       cachedAgeMs = null;
       applyPlaces(input.places);
     } else {
@@ -580,14 +663,14 @@
     // data / URL params already pin the position). The map already painted
     // at the default centre, so a slow or denied permission never blocks
     // the 1–2 s load — the map glides to the real position when it lands.
-    if (input.source === 'default' && navigator.geolocation) {
-      navigator.geolocation.getCurrentPosition(
-        function (pos) { setUserLocation(pos.coords.latitude, pos.coords.longitude); },
-        function () { /* denied / unavailable — stay on the default centre */ },
-        { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
-      );
+    if (input.source === 'default') {
+      locateMe(false); // gated on accuracy; a denied/coarse fix stays on the default centre
     }
   }
+
+  // The error overlay's retry: wired here, not in init, so it works
+  // even when init itself threw.
+  document.getElementById('retryBtn').addEventListener('click', function () { location.reload(); });
 
   // If the libraries never arrive, the spinner used to hang forever with no
   // explanation. After 10 s without a ready map, say so (skipped when init
@@ -598,9 +681,20 @@
     }
   }, 10000);
 
+  // A map that never constructs (dead WebGL context after a GPU
+  // hiccup, bad state on reload) used to fail silently until the 10 s
+  // watchdog showed a generic error. Fail loudly here instead: name
+  // the real error and offer a retry.
+  function initSafe() {
+    try { init(); }
+    catch (err) {
+      showError('Couldn’t start the map' + (err && err.message ? ' — ' + err.message : '') + '. Try again.');
+    }
+  }
+
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
+    document.addEventListener('DOMContentLoaded', initSafe);
   } else {
-    init();
+    initSafe();
   }
 })();
