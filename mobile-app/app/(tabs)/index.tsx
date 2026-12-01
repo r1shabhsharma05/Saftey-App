@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import {
   View,
   Text,
@@ -18,7 +18,8 @@ import * as Haptics from 'expo-haptics';
 import * as Location from 'expo-location';
 import * as Battery from 'expo-battery';
 import { Accelerometer } from 'expo-sensors';
-import { useRouter, useFocusEffect } from 'expo-router';
+import { useRouter, useFocusEffect, useNavigation } from 'expo-router';
+import { CommonActions, type NavigationAction } from '@react-navigation/native';
 import { supabase } from '../../utils/supabase';
 import { ensureProfile } from '../../utils/auth';
 import { getBackendUrl } from '../../utils/backendUrl';
@@ -83,6 +84,15 @@ const PROFILE_CACHE_KEY = 'cachedProfile';
 
 export default function TacticalDashboard() {
   const router = useRouter();
+  // WHY: the queued router.push can sit behind a still-pending cold-start
+  // navigation while the tab stays put — the first "Map" quick-action tap
+  // is silently lost. dispatchSync bypasses the routing queue (same path
+  // the tab bar's tabPress listener uses). It exists on the runtime
+  // navigation object (expo-router 58.0.31 useNavigationCache) but not
+  // in the public NavigationProp type, hence the cast.
+  const dispatchSync = (
+    useNavigation() as unknown as { dispatchSync: (action: NavigationAction) => void }
+  ).dispatchSync;
   // --- States ---
   const [status, setStatus] = useState<'SAFE' | 'ALERT ACTIVE'>('SAFE');
   const [lat, setLat] = useState<string>('Loading...');
@@ -1783,10 +1793,16 @@ export default function TacticalDashboard() {
   // D14: the route target is the nearest-best safe place — rankSafePlaces
   // weighs distance by category (police first), so this is the same
   // "best" the RESCUE button and the SOS message already use.
-  const rankedPlaces =
-    lat !== 'Loading...'
-      ? rankSafePlaces(cachedSafePlaces, parseFloat(lat), parseFloat(lng))
-      : [];
+  // WHY: rankedPlaces was rebuilt from live lat/lng on every render, so
+  // every GPS jitter re-sorted the chips under the user's finger. Rounding
+  // to ~100 m (same granularity as the route key) re-sorts only on real
+  // movement or a places refetch; the card's DOM nodes stop churning and
+  // taps land on the chip the user actually pressed.
+  const rankedPlaces = useMemo(
+    () => (lat !== 'Loading...' ? rankSafePlaces(cachedSafePlaces, parseFloat(lat), parseFloat(lng)) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [cachedSafePlaces, parseFloat(lat).toFixed(3), parseFloat(lng).toFixed(3)],
+  );
   const routePlace = rankedPlaces.length > 0 ? rankedPlaces[0] : null;
 
   // D15: the route badge blends the destination's safety with the
@@ -2127,7 +2143,7 @@ export default function TacticalDashboard() {
               // In-app map tab: the old Google Maps link needed a GPS
               // fix first and left the app; the tab has its own fix
               // and default centre, so no guard is needed here.
-              action: () => router.push('/map'),
+              action: () => dispatchSync(CommonActions.navigate('map')),
             },
             { icon: 'navigate', label: 'Rescue', action: handleNavigateNearest },
           ].map((item, idx) => (

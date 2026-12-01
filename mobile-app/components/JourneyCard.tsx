@@ -76,8 +76,16 @@ export default function JourneyCard({
 }: JourneyCardProps) {
   const [selectedId, setSelectedId] = useState<number | string | null>(null);
   const [etaMinutes, setEtaMinutes] = useState(25);
-  const options = places.slice(0, 5);
-  const selected = options.find((p) => p.id === selectedId) ?? options[0] ?? null;
+  // WHY: the selection is the user's tap, not the nearest place. The old
+  // `?? options[0]` fallback re-selected rank #1 whenever a GPS re-sort
+  // pushed the tapped place out of the top 5, so the tap looked ignored
+  // and the fill lagged one tap behind. The tapped place stays pinned
+  // first until the user taps another one.
+  const picked = places.find((p) => p.id === selectedId) ?? null;
+  const options = picked
+    ? [picked, ...places.filter((p) => p.id !== picked.id)].slice(0, 5)
+    : places.slice(0, 5);
+  const selected = picked ?? options[0] ?? null;
 
   return (
     <Card style={styles.card} borderRadius={20}>
@@ -167,7 +175,9 @@ export default function JourneyCard({
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipRow}>
               {options.map((place) => (
                 <TouchableOpacity
-                  key={String(place.id)}
+                  // WHY: OSM ids collide across node/way/relation, so a
+                  // bare id key can hand one chip's state to another.
+                  key={`${place.id}@${place.lat},${place.lng}`}
                   style={[styles.chip, selected?.id === place.id && styles.chipSelected]}
                   onPress={() => setSelectedId(place.id)}
                   activeOpacity={0.8}

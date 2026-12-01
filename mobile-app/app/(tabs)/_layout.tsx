@@ -1,4 +1,5 @@
 import { Tabs } from 'expo-router';
+import { CommonActions } from '@react-navigation/native';
 import React from 'react';
 import { StyleSheet, View } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
@@ -52,6 +53,22 @@ export default function TabLayout() {
       />
       <Tabs.Screen
         name="map"
+        listeners={({ navigation }) => ({
+          // WHY: the default tab press only enqueues a queued NAVIGATE,
+          // and on a cold start that intent can sit behind a still-pending
+          // navigation (lazy layout chunks / session redirect) while the
+          // tab stays put — the first tap is silently lost and only a
+          // later tap lands. Navigating synchronously here bypasses the
+          // routing queue (the same dispatchSync the top-tabs navigator
+          // already uses for its tab presses), so the first tap switches
+          // tabs even before the queued preload has turned the placeholder
+          // into a live route. Keep lazy: false — it still helps paint —
+          // this just stops the tap depending on it.
+          tabPress: (e) => {
+            e.preventDefault();
+            navigation.dispatchSync(CommonActions.navigate('map'));
+          },
+        })}
         options={{
           title: 'MAP',
           // Per-screen lazy:false, not just screenOptions: the tab
@@ -71,6 +88,15 @@ export default function TabLayout() {
       />
       <Tabs.Screen
         name="explore"
+        listeners={({ navigation }) => ({
+          // WHY: same cold-start queued-intent loss as MAP above — the
+          // first PROFILE tap can land while the router is still working
+          // through deferred navigation and never switch tabs.
+          tabPress: (e) => {
+            e.preventDefault();
+            navigation.dispatchSync(CommonActions.navigate('explore'));
+          },
+        })}
         options={{
           title: 'PROFILE',
           // Per-screen lazy:false — same reason as MAP above.

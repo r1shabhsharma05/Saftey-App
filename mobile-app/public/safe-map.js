@@ -383,8 +383,12 @@
         getSize: 13, getColor: [244, 246, 251], getPixelOffset: [0, -10],
         fontFamily: 'system-ui, sans-serif', characterSet: 'auto', pickable: false,
         // Dense centre: names print over each other — hide the
-        // overlapped ones instead of stacking them.
-        collisionEnabled: true
+        // overlapped ones instead of stacking them. collisionEnabled
+        // alone is inert: it only takes effect with the extension
+        // attached (vendored deck.gl 9.1.0 exposes it as
+        // deck.CollisionFilterExtension).
+        collisionEnabled: true,
+        extensions: [new deck.CollisionFilterExtension()]
       }));
       // Route line to nearest safe place
       if (state.showRoute && state.route) {

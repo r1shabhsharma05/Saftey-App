@@ -24,7 +24,8 @@ import {
   TouchableOpacity,
   AppState,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useNavigation } from 'expo-router';
+import { CommonActions, type NavigationAction } from '@react-navigation/native';
 import * as Location from 'expo-location';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { supabase } from '../utils/supabase';
@@ -73,7 +74,15 @@ const ROLE_LABELS: Record<GuardianRole, string> = {
 };
 
 export default function GuardianScreen() {
-  const router = useRouter();
+  // WHY: the queued router.back can sit behind a still-pending cold-start
+  // navigation and the first back tap is silently lost. dispatchSync
+  // bypasses the routing queue — the same sync path expo-router's own
+  // hardware-back handler uses (useBackButton). It exists on the runtime
+  // navigation object (58.0.31 useNavigationCache) but not in the public
+  // NavigationProp type, hence the cast.
+  const dispatchSync = (
+    useNavigation() as unknown as { dispatchSync: (action: NavigationAction) => void }
+  ).dispatchSync;
   const [loading, setLoading] = useState(true);
   const [signedOut, setSignedOut] = useState(false);
   const [userId, setUserId] = useState<string | null>(null);
@@ -419,7 +428,7 @@ export default function GuardianScreen() {
     <ScreenBackground>
       <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
         <View style={styles.topBar}>
-          <TouchableOpacity onPress={() => router.back()} style={styles.backBtn} activeOpacity={0.7}>
+          <TouchableOpacity onPress={() => dispatchSync(CommonActions.goBack())} style={styles.backBtn} activeOpacity={0.7}>
             <Ionicons name="chevron-back" size={24} color={Theme.colors.onSurface} />
           </TouchableOpacity>
           <Text style={styles.headerTitle}>Guardian home</Text>

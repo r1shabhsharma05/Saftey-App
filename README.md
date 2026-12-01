@@ -718,7 +718,29 @@ This section is deliberately honest — a safety app must not oversell itself.
   Compiler was ruled out (it runs on working auth screens too, and
   the tab button in node_modules is never compiled yet is dead), and
   no invisible overlay was found. Local only, not yet live-verified
-  in the browser retest.
+  in the browser retest. **Navigation round 4 (2 Dec):** the retest
+  showed the first tap after load is still swallowed (MAP ×2, PROFILE
+  ×1, "Map" quick action ×1, back arrow ×1), then all work — root cause
+  is the queued first navigation intent landing while the router is
+  still working through deferred navigation (lazy layout chunks /
+  session redirect); while `result.deferred` is set, new operations
+  queue instead of applying. MAP/PROFILE now navigate synchronously
+  from a `tabPress` listener (`dispatchSync`, the same sync path the
+  top-tabs navigator already uses), and the "Map" quick action and
+  guardian back arrow use `dispatchSync` too. Chip selection lagged
+  one tap behind because every GPS fix re-sorted the chips and a
+  tapped place dropping out of the top 5 silently re-selected rank #1
+  (`?? options[0]`); the tapped place is now pinned first, the ranking
+  is memoized on ~100 m rounded coords, and chip keys are
+  collision-proof (`id@lat,lng` — OSM ids collide across node/way).
+  Map label collisions were the deck.gl TextLayer, not the basemap:
+  round 3's `collisionEnabled: true` is inert without the extension,
+  so the TextLayer now carries `extensions: [new
+  deck.CollisionFilterExtension()]` (vendored deck.gl 9.1.0). Direct
+  /profile 404'd because the profile screen lives at /(tabs)/explore
+  and the static export emits one HTML file per route; a new
+  app/profile.tsx redirects to /explore, so the deep link and in-app
+  pushes both work.
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.
