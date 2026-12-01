@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import {
   View,
   Text,
@@ -67,12 +67,19 @@ import StatusPill from '../../components/ui/StatusPill';
 import SectionHeader from '../../components/ui/SectionHeader';
 import SafeHubCard from '../../components/ui/SafeHubCard';
 import PoliceStationCard from '../../components/ui/PoliceStationCard';
-import RouteMap from '../../components/RouteMap';
+
+// P4: the route map pulls @rnmapbox/maps — it loads only when a route
+// is ready to show, not in the home entry chunk.
+const RouteMap = lazy(() => import('../../components/RouteMap'));
 
 // Backend URL comes from EXPO_PUBLIC_BACKEND_URL (see .env.example).
 // Resolved eagerly: a missing/insecure URL throws a clear config error at
 // screen load instead of silently falling back to plaintext HTTP.
 const BACKEND_URL = getBackendUrl();
+
+// P5: profile cache key shared with the profile tab (explore.tsx) —
+// one row, one key, so home and profile never show different names.
+const PROFILE_CACHE_KEY = 'cachedProfile';
 
 export default function TacticalDashboard() {
   const router = useRouter();
@@ -112,6 +119,11 @@ export default function TacticalDashboard() {
   const [batteryFinalStatus, setBatteryFinalStatus] = useState<'sent' | 'failed' | null>(null);
   const [isMoving, setIsMoving] = useState(false);
   const [userData, setUserData] = useState<any>(null);
+  // P5: same stale-while-revalidate cache key the profile tab uses
+  // (explore.tsx) — the last profile renders instantly on mount and
+  // the network refreshes it behind. The ref guards the cross-account
+  // case: a cached row from another account must never flash as this user's.
+  const shownUserIdRef = useRef<string | null>(null);
   const [nearestStation, setNearestStation] = useState('Searching...');
   const [isLoading, setIsLoading] = useState(false);
   const [cachedSafePlaces, setCachedSafePlaces] = useState<any[]>([]);
@@ -147,6 +159,10 @@ export default function TacticalDashboard() {
   // raw system Alert.alert dialogs — grey, unstyled, and with a
   // misleading "check the backend URL" message on any network hiccup.
   const [sosBanner, setSosBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  // P5: SOS retry progress — the ladder (3 attempts, up to ~37 s)
+  // used to run silent behind the spinner; the user now sees which
+  // attempt is in flight. Null when no SOS send is running.
+  const [sosAttempt, setSosAttempt] = useState<{ attempt: number; total: number } | null>(null);
   const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showBanner = (kind: 'success' | 'error', text: string) => {
     setSosBanner({ kind, text });
@@ -357,13 +373,54 @@ export default function TacticalDashboard() {
           /* flag is best-effort */
         }
 
+        // P5: render the cached profile instantly (stale-while-
+        // revalidate, same key as the profile tab); the network
+        // refresh below replaces it. A corrupt cache must not skip
+        // the rest of setup, so this parses in its own try.
+        try {
+          const cachedProfile = await AsyncStorage.getItem(PROFILE_CACHE_KEY);
+          if (cachedProfile) {
+            const parsedProfile = JSON.parse(cachedProfile);
+            if (parsedProfile && typeof parsedProfile.id === 'string') {
+              shownUserIdRef.current = parsedProfile.id;
+              setUserData(parsedProfile);
+            }
+          }
+        } catch {
+          /* cache is best-effort */
+        }
+
         const { data: { user } } = await supabase.auth.getUser();
         if (user) {
-          // Users who signed up before the profiles flow existed may
-          // have no row — create it from auth metadata before selecting.
-          await ensureProfile(user);
-          const { data } = await supabase.from('profiles').select('*').eq('id', user.id).single();
-          if (data) setUserData(data);
+          // P5: a cached row from another account (sign-out → sign-in
+          // as someone else) must never stand as this user's — drop
+          // it and fall through to the fresh load below.
+          if (shownUserIdRef.current && shownUserIdRef.current !== user.id) {
+            shownUserIdRef.current = null;
+            await AsyncStorage.removeItem(PROFILE_CACHE_KEY).catch(() => {});
+            setUserData(null);
+          }
+          // P5: ensure + select run together instead of one after the
+          // other. They race on first login (row not created yet), so
+          // an empty select re-runs once after ensure settles — the
+          // normal case saves a round trip, the new-user case still
+          // gets its row.
+          const selectProfile = () =>
+            supabase.from('profiles').select('*').eq('id', user.id).single();
+          const [, { data }] = await Promise.all([ensureProfile(user), selectProfile()]);
+          let row = data ?? null;
+          if (!row) {
+            // First login: the row did not exist when the select ran
+            // (ensure was still creating it) — one re-select now that
+            // ensure has settled.
+            const retry = await selectProfile();
+            row = retry.data ?? null;
+          }
+          if (row) {
+            setUserData(row);
+            shownUserIdRef.current = user.id;
+            await AsyncStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(row)).catch(() => {});
+          }
         }
 
         await startLocationWatch();
@@ -727,11 +784,19 @@ export default function TacticalDashboard() {
   const postAlertWithRetry = async (payload: Record<string, unknown>): Promise<AlertPostResult> => {
     const delays = [0, 2500, 7000];
     let last: AlertPostResult = { reached: false, success: false, alertId: null, delivery: null, retry: null };
-    for (const delay of delays) {
+    for (let i = 0; i < delays.length; i++) {
+      const delay = delays[i];
       if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      // P5: show the ladder's progress — the user sees the attempt
+      // count instead of a silent spinner for up to ~37 s.
+      setSosAttempt({ attempt: i + 1, total: delays.length });
       last = await postAlertOnce(payload);
-      if (last.success) return last;
+      if (last.success) {
+        setSosAttempt(null);
+        return last;
+      }
     }
+    setSosAttempt(null);
     return last;
   };
 
@@ -1933,6 +1998,13 @@ export default function TacticalDashboard() {
             </TouchableOpacity>
           </Reanimated.View>
           <Text style={styles.sosButtonSub}>Tap for SOS</Text>
+          {/* P5: retry-ladder progress — shown while an SOS send is
+              working through its attempts. */}
+          {sosAttempt && (
+            <Text style={styles.voiceStatusText}>
+              {`Sending SOS… attempt ${sosAttempt.attempt} of ${sosAttempt.total}`}
+            </Text>
+          )}
           {/* D28 voice trigger status — honest states only: the
               native recognizer exists in the release build, not
               in Expo Go, and the line says so instead of faking
@@ -2066,17 +2138,26 @@ export default function TacticalDashboard() {
               title="Route to safety"
             />
             {routeState === 'ready' && route && routePlace ? (
-              <RouteMap
-                coordinates={route.coordinates}
-                distanceM={route.distanceM}
-                durationS={route.durationS}
-                destinationName={routePlace.name}
-                isBest
-                safety={routeSafety ?? undefined}
-                onOpenExternal={() =>
-                  Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${routePlace.lat},${routePlace.lng}`)
+              <Suspense
+                fallback={
+                  <Card style={styles.scanningCard}>
+                    <ActivityIndicator size="small" color={Theme.colors.primary} />
+                    <Text style={styles.scanningText}>Loading route map…</Text>
+                  </Card>
                 }
-              />
+              >
+                <RouteMap
+                  coordinates={route.coordinates}
+                  distanceM={route.distanceM}
+                  durationS={route.durationS}
+                  destinationName={routePlace.name}
+                  isBest
+                  safety={routeSafety ?? undefined}
+                  onOpenExternal={() =>
+                    Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${routePlace.lat},${routePlace.lng}`)
+                  }
+                />
+              </Suspense>
             ) : routeState === 'error' ? (
               <Card style={styles.scanningCard}>
                 <Text style={styles.scanningText}>Walking route unavailable right now.</Text>

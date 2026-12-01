@@ -1,9 +1,16 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as Location from 'expo-location';
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Platform, StyleSheet, Text, View } from 'react-native';
-import { WebView } from 'react-native-webview';
+import type { WebView as WebViewType } from 'react-native-webview';
 import { Theme } from '@/constants/theme';
+import { getFastFix } from '@/utils/location';
+
+// P4: the WebView (react-native-webview) is not in the entry chunk —
+// it loads only when this tab mounts, behind the same spinner the
+// tab already shows while the URL is being set.
+const WebView = lazy(() =>
+  import('react-native-webview').then((m) => ({ default: m.WebView }))
+);
 
 /**
  * Safe Map 3D — deck.gl + MapLibre map of nearby safe places, the walking
@@ -17,7 +24,7 @@ export default function SafeMapScreen() {
   const [mapUrl, setMapUrl] = useState<string | null>(null);
   const [injectedJs, setInjectedJs] = useState('');
   const [error, setError] = useState('');
-  const webViewRef = useRef<WebView>(null);
+  const webViewRef = useRef<WebViewType | null>(null);
 
   useEffect(() => {
     const setup = async () => {
@@ -37,20 +44,19 @@ export default function SafeMapScreen() {
         // Cache is optional — the map page fetches Overpass itself.
       }
 
-      try {
-        const { status } = await Location.requestForegroundPermissionsAsync();
-        if (status === 'granted') {
-          const loc = await Location.getCurrentPositionAsync({});
-          lat = loc.coords.latitude;
-          lng = loc.coords.longitude;
-        }
-      } catch {
-        // Permission denied or unavailable — map falls back to default center.
+      // P1: same as map.web.tsx — cached fix first, never await a
+      // fresh GPS fix before setting the URL; fixAgeMs stamps staleness.
+      let fixAgeMs = -1;
+      const fast = await getFastFix();
+      if (fast) {
+        lat = fast.latitude;
+        lng = fast.longitude;
+        fixAgeMs = Date.now() - fast.timestamp;
       }
 
       // Pass location in the URL too, so the map centers correctly even if
       // JS injection is unsupported on a platform.
-      setMapUrl(`${base}?lat=${lat}&lng=${lng}`);
+      setMapUrl(`${base}?lat=${lat}&lng=${lng}${fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : ''}`);
       setInjectedJs(
         `window.SAFELIFE_DATA = ${JSON.stringify({ lat, lng, places })}; true;`
       );
@@ -79,19 +85,28 @@ export default function SafeMapScreen() {
 
   return (
     <View style={styles.container}>
-      <WebView
-        ref={webViewRef}
-        source={{ uri: mapUrl }}
-        injectedJavaScriptBeforeContentLoaded={injectedJs}
-        javaScriptEnabled
-        domStorageEnabled
-        startInLoadingState
-        onError={(e) => setError(e.nativeEvent.description || 'Could not load the map.')}
-        onHttpError={(e) => {
-          if (e.nativeEvent.statusCode >= 400) setError(`Map page returned ${e.nativeEvent.statusCode}.`);
-        }}
-        style={styles.webview}
-      />
+      <Suspense
+        fallback={
+          <View style={styles.center}>
+            <ActivityIndicator size="large" color={Theme.colors.primary} />
+            <Text style={styles.loadingText}>Loading safe map…</Text>
+          </View>
+        }
+      >
+        <WebView
+          ref={webViewRef}
+          source={{ uri: mapUrl }}
+          injectedJavaScriptBeforeContentLoaded={injectedJs}
+          javaScriptEnabled
+          domStorageEnabled
+          startInLoadingState
+          onError={(e) => setError(e.nativeEvent.description || 'Could not load the map.')}
+          onHttpError={(e) => {
+            if (e.nativeEvent.statusCode >= 400) setError(`Map page returned ${e.nativeEvent.statusCode}.`);
+          }}
+          style={styles.webview}
+        />
+      </Suspense>
     </View>
   );
 }

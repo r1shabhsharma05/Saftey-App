@@ -13,11 +13,11 @@
 // category), capped at 50, so the URL stays short. The page also
 // keeps its own localStorage cache and self-fetch as fallback.
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as Location from 'expo-location';
 import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { Theme } from '@/constants/theme';
 import { getBackendUrl } from '@/utils/backendUrl';
+import { getFastFix } from '@/utils/location';
 
 const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map.html';
 const MAX_URL_PLACES = 50;
@@ -69,22 +69,37 @@ export default function SafeMapScreen() {
         // Cache is optional — the map page fetches places itself.
       }
 
-      try {
-        const { status } = await Location.requestForegroundPermissionsAsync();
-        if (status === 'granted') {
-          const loc = await Location.getCurrentPositionAsync({});
-          lat = loc.coords.latitude;
-          lng = loc.coords.longitude;
-        }
-      } catch {
-        // Permission denied or unavailable — map falls back to default center.
+      // P1: never await a fresh GPS fix before painting the map —
+      // getFastFix returns the cached last-known fix instantly (and
+      // refines in the background; the page re-centres itself when
+      // the fresh fix lands). The old await here could spin for
+      // minutes on a slow GPS fix. fixAgeMs stamps how stale the
+      // seed is, so the page never mistakes a cached fix for fresh.
+      let fixAgeMs = -1;
+      const fast = await getFastFix();
+      if (fast) {
+        lat = fast.latitude;
+        lng = fast.longitude;
+        fixAgeMs = Date.now() - fast.timestamp;
       }
+
+      if (cancelled) return;
+      const params = `lat=${lat}&lng=${lng}${fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : ''}`;
+      const buildUrl = (pls: MapPlace[]) =>
+        pls.length > 0
+          ? `${base}?${params}&places=${encodeURIComponent(JSON.stringify(pls))}`
+          : `${base}?${params}`;
+      // Paint now with whatever we have (cached places or none) —
+      // the predict fetch below must not hold the first paint hostage.
+      setMapUrl(buildUrl(places));
 
       // Empty cache: fetch the places ourselves and ride them in the URL.
       // The iframed page cannot do this fetch — its sandboxed opaque
       // origin fails the backend CORS allowlist, so a first-run web map
       // used to show "Safe places unavailable". The parent runs on the
-      // real origin, so the same call succeeds here.
+      // real origin, so the same call succeeds here. Runs behind the
+      // first paint; the URL updates once when places land (one iframe
+      // reload — the page's own self-fetch is the fallback if this fails).
       if (places.length === 0) {
         try {
           const controller = new AbortController();
@@ -98,7 +113,7 @@ export default function SafeMapScreen() {
             const data: unknown = await res.json();
             const list = (data as { places?: unknown })?.places;
             if (Array.isArray(list)) {
-              places = list
+              const fetched = list
                 .filter(
                   (p) =>
                     p &&
@@ -122,6 +137,7 @@ export default function SafeMapScreen() {
                     category: typeof q.category === 'string' ? q.category : undefined,
                   };
                 });
+              if (fetched.length > 0 && !cancelled) setMapUrl(buildUrl(fetched));
             }
           }
         } catch {
@@ -129,14 +145,6 @@ export default function SafeMapScreen() {
           // map page shows its honest "unavailable" status.
         }
       }
-
-      if (cancelled) return;
-      const params = `lat=${lat}&lng=${lng}`;
-      setMapUrl(
-        places.length > 0
-          ? `${base}?${params}&places=${encodeURIComponent(JSON.stringify(places))}`
-          : `${base}?${params}`
-      );
     };
 
     void setup();

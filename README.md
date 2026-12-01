@@ -651,7 +651,18 @@ This section is deliberately honest — a safety app must not oversell itself.
   the 5 nearest options on screen, places stay ranked nearest-first with
   the route drawn to the nearest one, and the bottom card answers
   "kidhar bhaagna hai" with a compass arrow + direction ("↗ Run
-  North-East — 191 m").
+  North-East — 191 m"). **Speed round (1 Dec):** the map tab no longer
+  waits on a fresh GPS fix — it paints immediately from the cached
+  last-known fix (`getFastFix`, age stamped as `fixAgeMs` and shown in
+  the status line when over a minute old) and refines when the real fix
+  lands; the MapLibre tile worker is self-hosted
+  (`public/vendor/maplibre-gl-csp-worker.js`, 5.7.0, same-origin via
+  `setWorkerUrl`) so vector tiles parse in the sandboxed iframe, with
+  Esri raster as a 12 s fallback; hashed chunks (`/_expo/static/`,
+  `/assets/`) are `Cache-Control: immutable`; the map route and
+  `RouteMap` load lazily; home/profile render from cache while the
+  network refreshes behind; `/route` responses are cached per 100 m
+  grid for 5 min like `/predict`.
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.

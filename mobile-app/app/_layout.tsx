@@ -166,10 +166,27 @@ export default function RootLayout() {
   useEffect(() => {
     // Check initial session — with a catch: a rejected getSession()
     // used to leave `initialized` false forever and the app hung.
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
+    // P5: a HUNG getSession (not just a rejected one) did the same —
+    // the splash never cleared. Race it against an 8 s timeout and
+    // fail open: the auth listener below still delivers the session
+    // when it lands, and routing re-runs then.
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
       setInitialized(true);
+    }, 8000);
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      clearTimeout(timer);
+      if (!timedOut) {
+        setSession(session);
+        setInitialized(true);
+      } else if (session) {
+        // Late answer after the timeout already unblocked the app —
+        // still take the session, or the user lands logged-out.
+        setSession(session);
+      }
     }).catch(() => {
+      clearTimeout(timer);
       setInitialized(true);
     });
 
@@ -182,6 +199,7 @@ export default function RootLayout() {
     );
 
     return () => {
+      clearTimeout(timer);
       authListener?.subscription.unsubscribe();
     };
   }, []);

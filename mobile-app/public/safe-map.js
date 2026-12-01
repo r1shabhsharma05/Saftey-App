@@ -84,7 +84,10 @@
           try { places = validatePlaces(JSON.parse(decodeURIComponent(q.get('places')))); }
           catch (e) { places = null; } // malformed JSON is no places, never a crash
         }
-        return { lat: lat, lng: lng, places: places, source: 'params' };
+        // P1: fixAgeMs stamps how stale the seed fix is, so the page
+        // never mistakes a cached fix for a fresh one.
+        var fixAge = parseInt(q.get('fixAgeMs'), 10);
+        return { lat: lat, lng: lng, places: places, source: 'params', fixAgeMs: (isFinite(fixAge) && fixAge >= 0) ? fixAge : -1 };
       }
     } catch (e) { /* fall through */ }
     return { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng, places: null, source: 'default' };
@@ -215,31 +218,56 @@
 
     var input = readInput();
     var userLat = input.lat, userLng = input.lng;
+    var fixAgeMs = input.fixAgeMs || -1; // P1: -1 = no stamp (fresh or default centre)
 
-    // Sandboxed iframe (the app's MAP tab) cannot start MapLibre's
-    // Blob-URL tile worker — Chrome blocks workers from an opaque
-    // origin — so vector tiles never parse and the basemap stays black
-    // (the style JSON still loads, which is why attribution shows).
-    // Raster tiles load as plain images and decode on the main thread,
-    // so the embedded view uses a raster basemap. CARTO's raster tiles
-    // now return an "API KEY REQUIRED" error tile with no key (verified
-    // 30 Nov 21:53), so the embedded view uses Esri's World Dark Gray
-    // Base instead — keyless, dark theme, real tiles verified. The
-    // top-level view (direct page / native WebView) keeps the vector
-    // style. deck.gl columns/route/dot are unaffected either way.
-    var embedded = window.self !== window.top;
+    // Same-origin worker (P2): the vendored UMD bundle spawns its tile
+    // worker from a Blob URL by default, and Chrome blocks Blob-URL
+    // workers from this page's sandboxed iframe (opaque origin), so
+    // vector tiles never parsed and the basemap stayed black. The
+    // 5.7.0 CSP worker file is the same release's worker as a plain
+    // classic script — same-origin, no blob — so point at it before
+    // the first Map. If it still fails, the raster fallback below
+    // keeps the map usable instead of black.
+    if (typeof maplibregl.setWorkerUrl === 'function') {
+      maplibregl.setWorkerUrl('vendor/maplibre-gl-csp-worker.js');
+    }
+    // Esri raster basemap — keyless, dark theme, real tiles verified.
+    // Fallback only now: vector is tried first in both views (CARTO
+    // raster tiles return an "API KEY REQUIRED" error tile with no key,
+    // verified 30 Nov 21:53, so raster means Esri, never CARTO).
+    var rasterStyle = {
+      version: 8,
+      sources: { esri: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], tileSize: 256, attribution: 'Esri, HERE, Garmin, © OpenStreetMap contributors' } },
+      layers: [{ id: 'esri', type: 'raster', source: 'esri' }]
+    };
     var map = new maplibregl.Map({
       container: 'map',
-      style: embedded ? {
-        version: 8,
-        sources: { esri: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], tileSize: 256, attribution: 'Esri, HERE, Garmin, © OpenStreetMap contributors' } },
-        layers: [{ id: 'esri', type: 'raster', source: 'esri' }]
-      } : 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
       center: [userLng, userLat],
       zoom: 15,
       pitch: 60,
       bearing: 0,
-      attributionControl: false
+      attributionControl: false,
+      // P2: separates fetch vs parse vs glyph time in the Resource
+      // Timing entries, so the next measurement can tell which leg
+      // is slow instead of guessing from the total.
+      collectResourceTiming: true
+    });
+    // Raster fallback: if the vector style never loads (worker still
+    // blocked in the sandbox, tiles failing), fall back to Esri raster
+    // once rather than leaving a black map. The flag keeps a failed
+    // raster load from looping back into itself.
+    var fellBackToRaster = false;
+    function useRasterFallback() {
+      if (fellBackToRaster) return;
+      fellBackToRaster = true;
+      try { map.setStyle(rasterStyle); } catch (e) { /* raster is best effort too */ }
+    }
+    var styleTimer = setTimeout(function () { if (!map.loaded()) useRasterFallback(); }, 12000);
+    map.on('load', function () { clearTimeout(styleTimer); });
+    map.on('error', function (e) {
+      if (fellBackToRaster || !e || !e.error) return;
+      if (/worker/i.test(String((e.error && e.error.message) || e.error))) useRasterFallback();
     });
     // Zoom + attribution at top-right: the bottom card spans the full width
     // at the bottom, so bottom-right controls rendered underneath it —
@@ -343,6 +371,14 @@
       return 'cached ' + Math.floor(mins / 60) + 'h ' + (mins % 60) + 'm ago';
     }
 
+    // P1: the seed fix may be a cached last-known position — say how
+    // old it is (only when over a minute) instead of implying fresh.
+    function fixAgeLabel() {
+      if (!(fixAgeMs > 60000)) return '';
+      var mins = Math.round(fixAgeMs / 60000);
+      return ' · location ' + (mins < 60 ? mins + 'm' : Math.floor(mins / 60) + 'h ' + (mins % 60) + 'm') + ' old';
+    }
+
     function placesSourceLabel() {
       if (placesSource === 'google-places') return ' · via Google Places';
       if (placesSource === 'overpass') return ' · via OpenStreetMap';
@@ -384,7 +420,7 @@
         'https://www.google.com/maps/dir/?api=1&destination='
         + encodeURIComponent(place.lat) + ',' + encodeURIComponent(place.lng);
       document.getElementById('safeCard').classList.remove('hidden');
-      document.getElementById('status').textContent = state.places.length + ' safe places nearby' + placesSourceLabel();
+      document.getElementById('status').textContent = state.places.length + ' safe places nearby' + placesSourceLabel() + fixAgeLabel();
     }
 
     function loadRoute(place) {
@@ -409,6 +445,7 @@
     // Pulse animation for the user dot — a 100 ms tick is plenty for a
     // 2 s pulse, and it no longer rebuilds every layer 60×/s.
     setInterval(function () {
+      if (document.hidden) return; // P7: no 10 Hz redraws while the tab is hidden
       state.pulse = (Date.now() % 2000) / 2000;
       renderLayers();
     }, 100);

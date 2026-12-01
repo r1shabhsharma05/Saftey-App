@@ -3,13 +3,19 @@
 // then restored. Fixture geometry is the first points of a real OSRM
 // answer for 28.6139,77.2090 → 28.6200,77.2150 (probed 2026-11-06).
 const test = require("node:test");
+const { beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
 const express = require("express");
 const http = require("node:http");
 const axios = require("axios");
 
-const { getWalkingRoute } = require("../services/route");
+const { getWalkingRoute, _resetRouteCache } = require("../services/route");
 const routeRouter = require("../routes/route");
+
+// Every test below routes the same fixture pair, so the P6 grid cache
+// must start empty per test or a stubbed answer from one test would
+// leak into the next.
+beforeEach(() => _resetRouteCache());
 
 const osrmOk = () => ({
   code: "Ok",
@@ -71,6 +77,50 @@ test("service: stubbed OSRM Ok returns rounded distance/duration + geometry", as
     assert.ok(seenUrls.some((u) => u.includes("/route/v1/foot/")));
     assert.ok(seenUrls.some((u) => u.includes("routing.openstreetmap.de/routed-foot/route/v1/driving/")));
     assert.equal(seenOpts.timeout, 10000);
+  } finally {
+    restore();
+  }
+});
+
+test("service: repeat request in the same grid cell serves the cache without OSRM", async () => {
+  let calls = 0;
+  const restore = stubAxios(async () => {
+    calls += 1;
+    return { data: osrmOk() };
+  });
+  try {
+    const first = await getWalkingRoute(28.6139, 77.209, 28.62, 77.215);
+    assert.equal(first.distanceM, 2969);
+    assert.equal(calls, 2); // both hosts race on a miss
+    // Same cell (~100 m grid): a few metres of GPS drift must not
+    // re-buy the route.
+    const second = await getWalkingRoute(28.61395, 77.20904, 28.62001, 77.21502);
+    assert.deepEqual(second, first);
+    assert.equal(calls, 2);
+    // A different cell misses the cache and goes upstream again.
+    await getWalkingRoute(28.6239, 77.219, 28.63, 77.225);
+    assert.equal(calls, 4);
+  } finally {
+    restore();
+  }
+});
+
+test("service: a failed lookup is not cached", async () => {
+  let calls = 0;
+  const restore = stubAxios(async () => {
+    calls += 1;
+    return calls <= 2
+      ? { data: { code: "NoRoute", routes: [] } }
+      : { data: osrmOk() };
+  });
+  try {
+    await assert.rejects(
+      getWalkingRoute(28.6139, 77.209, 28.62, 77.215),
+      (err) => err.code === "NO_ROUTE"
+    );
+    const route = await getWalkingRoute(28.6139, 77.209, 28.62, 77.215);
+    assert.equal(route.distanceM, 2969);
+    assert.equal(calls, 4); // 2 for the failure + 2 for the retry
   } finally {
     restore();
   }
