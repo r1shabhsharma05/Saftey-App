@@ -334,7 +334,7 @@ export default function RootLayout() {
 
     if (!session && inTabsGroup) {
       router.replace('/onboarding');
-    } else if (session && !inTabsGroup && segments[0] !== 'reset-password' && segments[0] !== 'guardian') {
+    } else if (session && !inTabsGroup && segments[0] !== 'reset-password' && segments[0] !== 'guardian' && segments[0] !== 'profile') {
       // reset-password is exempt: a recovery link creates a session
       // BEFORE the user has typed the new password — bouncing to the
       // tabs here would make password reset impossible.
@@ -342,6 +342,10 @@ export default function RootLayout() {
       // the home Guardian card while signed in — without this, the
       // push lands and this effect instantly bounces back to /(tabs),
       // so the card looks dead (no URL change, no error).
+      // profile is exempt too: it is a top-level redirect screen
+      // (app/profile.tsx) that replace()s to /(tabs)/explore — without
+      // this, a direct /profile load bounces back to /(tabs) before the
+      // redirect lands, so the deep link shows the home tab instead.
       router.replace('/(tabs)');
     } else if (!session && !inTabsGroup && !inAuthGroup) {
       router.replace('/onboarding');

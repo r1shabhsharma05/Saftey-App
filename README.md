@@ -740,7 +740,34 @@ This section is deliberately honest — a safety app must not oversell itself.
   /profile 404'd because the profile screen lives at /(tabs)/explore
   and the static export emits one HTML file per route; a new
   app/profile.tsx redirects to /explore, so the deep link and in-app
-  pushes both work.
+  pushes both work. **Navigation round 5 (2 Dec):** the round-4 retest
+  showed NO home-screen tap working at all after a fresh sign-in —
+  worse than the pre-fix first-tap drop. Diagnosis split it three ways.
+  (1) PROVEN — the round-4 tabPress listeners called dispatchSync on
+  the screen's own navigation, but lazy:false preloads every tab on
+  mount and preloaded routes keep isPreloaded:true, whose per-screen
+  dispatchSync silently drops the action in production (no error, no
+  log); with preventDefault already called, every tab tap was dead.
+  The listeners now dispatch on the parent navigator, whose
+  dispatchSync is ungated (and resolves to the deepest focused
+  navigator, i.e. the tabs router); if no parent dispatch exists,
+  preventDefault is skipped so the default tab press runs. The "Map"
+  quick action and guardian back arrow were verified correct as
+  written (focused routes are never preloaded), so their deadness in
+  the retest is attributed to the retest's lost-connection automation
+  failure, not the app — the clean retest will discriminate. (2)
+  PROVEN — /profile redirected to / instead of showing the profile
+  screen: profile.tsx mounts and replace()s to /explore, but the root
+  auth effect runs after it in the same commit and bounces any
+  non-exempt top-level route to /(tabs); 'profile' is now exempt
+  alongside 'reset-password' and 'guardian'. (3) GPS re-render churn
+  was ruled out as a tap killer: the home screen does re-render on
+  every fix (web ignores the watch intervals), but the tab bar lives
+  in a separate component home never re-renders, and Enter/Space with
+  a visible focus ring proves the node was alive — the total deadness
+  matches the lost-connection automation failure, so no GPS change was
+  made; the retest protocol is to re-query elements before each tap
+  and let GPS settle first.
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.
