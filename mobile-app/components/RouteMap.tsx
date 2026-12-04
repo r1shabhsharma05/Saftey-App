@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, StyleSheet } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Theme } from '../constants/theme';
 import Card from './ui/Card';
@@ -34,33 +34,39 @@ export default function RouteMap({
   safety,
   onOpenExternal,
 }: Props) {
+  // Whole-card tap: the card body itself had no press handler, so
+  // tapping the route (not just the small button) did nothing. The
+  // card's only action is opening directions; the button inside fires
+  // the same action on its own area.
   return (
-    <Card style={styles.card}>
-      <View style={styles.header}>
-        <View style={styles.titleBox}>
-          <Text style={styles.title} numberOfLines={1}>
-            {destinationName}
-          </Text>
-          <Text style={styles.meta}>
-            {formatRouteDistance(distanceM)} · {formatDuration(durationS)} walk
-          </Text>
-        </View>
-        {isBest && (
-          <View style={styles.bestPill}>
-            <Ionicons name="sparkles" size={12} color={Theme.colors.primaryText} />
-            <Text style={styles.bestText}>Best route</Text>
+    <TouchableOpacity activeOpacity={0.85} onPress={onOpenExternal}>
+      <Card style={styles.card}>
+        <View style={styles.header}>
+          <View style={styles.titleBox}>
+            <Text style={styles.title} numberOfLines={1}>
+              {destinationName}
+            </Text>
+            <Text style={styles.meta}>
+              {formatRouteDistance(distanceM)} · {formatDuration(durationS)} walk
+            </Text>
           </View>
-        )}
-        {safety && <SafetyBadge safety={safety} />}
-      </View>
+          {isBest && (
+            <View style={styles.bestPill}>
+              <Ionicons name="sparkles" size={12} color={Theme.colors.primaryText} />
+              <Text style={styles.bestText}>Best route</Text>
+            </View>
+          )}
+          {safety && <SafetyBadge safety={safety} />}
+        </View>
 
-      <AppleButton
-        title="Open in Google Maps"
-        variant="tinted"
-        onPress={onOpenExternal}
-        icon={<Ionicons name="map-outline" size={16} color={Theme.colors.primaryText} />}
-      />
-    </Card>
+        <AppleButton
+          title="Open in Google Maps"
+          variant="tinted"
+          onPress={onOpenExternal}
+          icon={<Ionicons name="map-outline" size={16} color={Theme.colors.primaryText} />}
+        />
+      </Card>
+    </TouchableOpacity>
   );
 }
 

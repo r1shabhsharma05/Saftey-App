@@ -32,27 +32,34 @@ export default function SafeHubCard({ place, width = 148, ctaLabel = 'Get direct
   const displayDist = dist > 1000 ? `${(dist / 1000).toFixed(1)} km` : `${Math.round(dist)} m`;
 
   return (
-    <Card style={[styles.card, { width }]} borderRadius={20}>
-      <View style={styles.header}>
-        <View style={[styles.iconDot, { backgroundColor: meta.color + '1F' }]}>
-          <Ionicons name={meta.icon as any} size={22} color={meta.color} />
+    <TouchableOpacity
+      activeOpacity={0.85}
+      onPress={() =>
+        Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${place.lat},${place.lng}`)
+      }
+    >
+      <Card style={[styles.card, { width }]} borderRadius={20}>
+        <View style={styles.header}>
+          <View style={[styles.iconDot, { backgroundColor: meta.color + '1F' }]}>
+            <Ionicons name={meta.icon as any} size={22} color={meta.color} />
+          </View>
+          <Text style={styles.distance}>{displayDist}</Text>
         </View>
-        <Text style={styles.distance}>{displayDist}</Text>
-      </View>
-      <Text style={styles.name} numberOfLines={2}>
-        {place.name}
-      </Text>
-      {place.safety && <SafetyBadge safety={place.safety} />}
-      <TouchableOpacity
-        style={styles.cta}
-        activeOpacity={0.7}
-        onPress={() =>
-          Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${place.lat},${place.lng}`)
-        }
-      >
-        <Text style={styles.ctaText}>{ctaLabel}</Text>
-      </TouchableOpacity>
-    </Card>
+        <Text style={styles.name} numberOfLines={2}>
+          {place.name}
+        </Text>
+        {place.safety && <SafetyBadge safety={place.safety} />}
+        <TouchableOpacity
+          style={styles.cta}
+          activeOpacity={0.7}
+          onPress={() =>
+            Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${place.lat},${place.lng}`)
+          }
+        >
+          <Text style={styles.ctaText}>{ctaLabel}</Text>
+        </TouchableOpacity>
+      </Card>
+    </TouchableOpacity>
   );
 }
 

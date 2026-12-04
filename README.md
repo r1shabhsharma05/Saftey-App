@@ -790,7 +790,39 @@ This section is deliberately honest — a safety app must not oversell itself.
   noted for the smooth-map work, not fixed here: returning home
   pre-selects DISPANSERY + "25 min" with no input, and one zoom level
   deeper the basemap tiles fail ("Map data not yet available") with
-  very low-contrast labels.
+  very low-contrast labels. **Smooth map + home actions (4 Dec):** the
+  two items noted in round 6 are fixed here. (1) Deep-zoom tiles: Esri
+  Canvas/World_Dark_Gray_Base serves real tiles only to z16 — z17+ returns
+  the service's identical 2,521-byte "Map data not yet available"
+  placeholder (verified by hash, 4 Dec), so the embedded view is now
+  vector-first: a self-hosted `public/vector-style.json` (CARTO
+  dark-matter snapshot, fetched 4 Dec) with all 27 text-label layers
+  repainted bright (roads #f4f6fb, halo #0b0b18) for contrast, used by
+  both the embedded and top-level views, with the Esri raster as fallback
+  (watchdog 8 s embedded / 12 s top-level) and `maxzoom: 16` on the raster
+  source so deep zoom upscales instead of requesting the watermark. The
+  old "vector never parses in the sandbox" note (30 Nov) was never
+  isolated and predates the self-hosted vendor + current CSP
+  (`worker-src 'self' blob:`), so the fallback — not a second raster
+  path — is the safety net. (2) First paint: `/vendor/*` now serves
+  `Cache-Control: max-age=86400` (1 day, not immutable — filenames carry
+  no hash, so version bumps propagate within a day), and the map iframe /
+  WebView loads `/safe-map` directly instead of `/safe-map.html`, skipping
+  the cleanUrls 308 (measured ~1.2 s TTFB from the VM). The 30–45 s first
+  paint from 30 Nov no longer reproduces (tiles ~1 s, vendor JS ~2 s from
+  the VM). (3) Home actions: the four sections' card bodies had no press
+  handler — only small inner buttons did — so tapping a section did nothing;
+  RouteMap, PoliceStationCard and SafeHubCard are now tappable across the
+  whole card (primary action: directions), the empty-police banner opens
+  the map tab, and `startJourney` now catches failures visibly instead of
+  a silent rejection. AppleButton itself is exonerated (GuardianCard's
+  worked in the 4 Dec retest). (4) Map Navigate: the old
+  `<a target="_blank">` never fired inside the sandboxed iframe
+  (`sandbox="allow-scripts"` has no `allow-popups`); it is now a button
+  that immediately shows the route to the selected safe place in-app and
+  frames the whole route on screen (Google-Maps-directions behaviour),
+  per the owner's 4 Dec clarification. Free routes only — no billing, no
+  Google Maps JS API.
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.

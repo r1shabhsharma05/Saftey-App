@@ -20,7 +20,7 @@ import { getBackendUrl } from '@/utils/backendUrl';
 import { calculateDistance } from '@/utils/escapeLogic';
 import { getFastFix } from '@/utils/location';
 
-const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map.html';
+const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map';
 const MAX_URL_PLACES = 50;
 
 interface MapPlace {
@@ -43,7 +43,7 @@ export default function SafeMapScreen() {
   useEffect(() => {
     let cancelled = false;
     const setup = async () => {
-      const base = process.env.EXPO_PUBLIC_MAP_URL || '/safe-map.html';
+      const base = process.env.EXPO_PUBLIC_MAP_URL || '/safe-map';
 
       let lat = 28.6139;
       let lng = 77.2090;

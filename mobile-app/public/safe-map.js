@@ -233,25 +233,29 @@
     // SecurityError there — an https URL is never same-origin
     // with an opaque origin — so init died before the map existed and
     // the 10 s watchdog reported a total failure. The default Blob-URL
-    // worker is same-opaque-origin, so it constructs fine, but vector
-    // tiles never parsed from it in the sandbox (black basemap, 30 Nov)
-    // — so the embedded view uses Esri raster directly, as before
-    // (979661a). No setWorkerUrl call: the Blob worker is the default
-    // and already parses vector tiles off-thread on the top-level view.
+    // worker is same-opaque-origin, so it constructs fine, and the
+    // vector tiles parse off-thread from it — the embedded view now
+    // uses the same self-hosted vector style as the top level
+    // (vector-style.json, a CARTO dark-matter snapshot with the label
+    // paint raised for contrast). If the vector style ever fails to
+    // load in the sandbox, the watchdog below falls back to Esri
+    // raster instead of leaving a black map. No setWorkerUrl call.
     var embedded = window.self !== window.top;
-    // Esri raster basemap — keyless, dark theme, real tiles verified.
-    // The embedded view uses it directly; the top-level view tries the
-    // CARTO vector style first and falls back to it below (CARTO raster
-    // returns an "API KEY REQUIRED" error tile with no key, verified
-    // 30 Nov 21:53, so raster means Esri, never CARTO).
+    // Esri raster basemap — keyless, dark theme, real tiles verified
+    // to z16 only: z17+ returns the service's identical 2,521-byte
+    // "Map data not yet available" placeholder tile (verified 4 Dec
+    // by hash), so the source caps at maxzoom 16 and MapLibre
+    // upscales z16 tiles instead of requesting the watermark.
+    // (CARTO raster returns an "API KEY REQUIRED" error tile with no
+    // key, verified 30 Nov 21:53, so raster means Esri, never CARTO.)
     var rasterStyle = {
       version: 8,
-      sources: { esri: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], tileSize: 256, attribution: 'Esri, HERE, Garmin, © OpenStreetMap contributors' } },
+      sources: { esri: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], tileSize: 256, maxzoom: 16, attribution: 'Esri, HERE, Garmin, © OpenStreetMap contributors' } },
       layers: [{ id: 'esri', type: 'raster', source: 'esri' }]
     };
     var map = new maplibregl.Map({
       container: 'map',
-      style: embedded ? rasterStyle : 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      style: 'vector-style.json',
       center: [userLng, userLat],
       zoom: 15,
       pitch: 60,
@@ -272,7 +276,7 @@
       fellBackToRaster = true;
       try { map.setStyle(rasterStyle); } catch (e) { /* raster is best effort too */ }
     }
-    var styleTimer = setTimeout(function () { if (!map.loaded()) useRasterFallback(); }, 12000);
+    var styleTimer = setTimeout(function () { if (!map.loaded()) useRasterFallback(); }, embedded ? 8000 : 12000);
     map.on('load', function () { clearTimeout(styleTimer); });
     map.on('error', function (e) {
       if (fellBackToRaster || !e || !e.error) return;
@@ -466,9 +470,6 @@
         (CATEGORY_LABELS[place.category] || 'Safe place') + ' · ' + fmtDistance(dist) + ' away · ~' + mins + ' min walk';
       document.getElementById('safeDir').textContent =
         dirLabel(bearingTo(place.lat, place.lng)) + ' — ' + fmtDistance(dist);
-      document.getElementById('navBtn').href =
-        'https://www.google.com/maps/dir/?api=1&destination='
-        + encodeURIComponent(place.lat) + ',' + encodeURIComponent(place.lng);
       document.getElementById('safeCard').classList.remove('hidden');
       document.getElementById('status').textContent = state.places.length + ' safe places nearby' + placesSourceLabel() + fixAgeLabel() + rejectedFixNote;
     }
@@ -539,6 +540,34 @@
       this.textContent = state.showRoute ? 'Hide route' : 'Show route';
       staticDirty = true; renderLayers();
     });
+
+    // Navigate = Google-Maps-directions behaviour, in-app: tapping it
+    // immediately shows the route to the selected safe place and
+    // frames the whole route on screen. It is a plain button, not a
+    // link: the old <a target="_blank"> never fired inside the
+    // sandboxed iframe (sandbox="allow-scripts" has no allow-popups),
+    // so the tap did nothing at all. The route draws from the
+    // already-loaded geometry when present (straight-line endpoints
+    // while the real route is still fetching); loadRoute re-renders
+    // the line when it lands.
+    function showRouteToSelected() {
+      var place = state.nearest;
+      if (!place) return;
+      state.showRoute = true;
+      document.getElementById('routeBtn').textContent = 'Hide route';
+      var coords = state.route ? state.route.geometry.coordinates : null;
+      if (!state.route) loadRoute(place);
+      staticDirty = true; renderLayers();
+      var pts = coords && coords.length >= 2 ? coords : [[userLng, userLat], [place.lng, place.lat]];
+      var lons = pts.map(function (p) { return p[0]; });
+      var lats = pts.map(function (p) { return p[1]; });
+      map.fitBounds(
+        [[Math.min.apply(null, lons), Math.min.apply(null, lats)],
+         [Math.max.apply(null, lons), Math.max.apply(null, lats)]],
+        { padding: 80, maxZoom: 16, duration: 800 }
+      );
+    }
+    document.getElementById('navBtn').addEventListener('click', showRouteToSelected);
 
     // Let the host app (WebView) push fresh data. M-01: only the page's
     // own origin may do that — any other origin's message is dropped,

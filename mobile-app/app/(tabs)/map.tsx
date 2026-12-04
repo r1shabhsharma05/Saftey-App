@@ -20,7 +20,7 @@ const WebView = lazy(() =>
  * The map page (public/safe-map.html) is a standalone page so it can also
  * be opened directly in a browser for verification.
  */
-const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map.html';
+const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map';
 const MAX_URL_PLACES = 50;
 
 export default function SafeMapScreen() {
@@ -34,7 +34,7 @@ export default function SafeMapScreen() {
       // Base URL: env override, relative on web (same origin), production URL on native.
       const base =
         process.env.EXPO_PUBLIC_MAP_URL ||
-        (Platform.OS === 'web' ? '/safe-map.html' : DEFAULT_MAP_URL);
+        (Platform.OS === 'web' ? '/safe-map' : DEFAULT_MAP_URL);
 
       let lat = 28.6139;
       let lng = 77.2090;

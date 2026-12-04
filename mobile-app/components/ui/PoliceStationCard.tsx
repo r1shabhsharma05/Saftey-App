@@ -24,44 +24,46 @@ export default function PoliceStationCard({ name, phone, distanceLabel, directio
   // implausible dials the 100 emergency number instead, and the
   // separators are stripped from the tel: URI itself.
   const dialNumber = sanitizePhone(phone, '100');
+  const openDirections = () =>
+    Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`);
 
+  // Whole-card tap: the row body itself had no press handler, so
+  // tapping the station (not just the small Go button) did nothing.
+  // The row's primary action is directions; Call keeps its own
+  // button inside and wins on its area.
   return (
-    <Card style={styles.card}>
-      <View style={styles.header}>
-        <Text style={styles.name} numberOfLines={1}>
-          {name}
-        </Text>
-        {safety && <SafetyBadge safety={safety} />}
-        <View style={styles.distBadge}>
-          <Ionicons name="compass" size={12} color={Theme.colors.success} />
-          <Text style={styles.distText}>
-            {distanceLabel} {direction}
+    <TouchableOpacity activeOpacity={0.85} onPress={openDirections}>
+      <Card style={styles.card}>
+        <View style={styles.header}>
+          <Text style={styles.name} numberOfLines={1}>
+            {name}
           </Text>
+          {safety && <SafetyBadge safety={safety} />}
+          <View style={styles.distBadge}>
+            <Ionicons name="compass" size={12} color={Theme.colors.success} />
+            <Text style={styles.distText}>
+              {distanceLabel} {direction}
+            </Text>
+          </View>
         </View>
-      </View>
-      <View style={styles.actions}>
-        <TouchableOpacity
-          style={styles.callBtn}
-          activeOpacity={0.7}
-          onPress={() => Linking.openURL(`tel:${dialNumber.replace(/[\s\-()]/g, '')}`)}
-        >
-          <Ionicons name="call" size={15} color={Theme.colors.onSurface} />
-          <Text style={styles.callText}>
-            {dialNumber === '100' ? '100 · Emergency' : dialNumber}
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={styles.navBtn}
-          activeOpacity={0.8}
-          onPress={() =>
-            Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`)
-          }
-        >
-          <Ionicons name="navigate" size={13} color="#FFFFFF" />
-          <Text style={styles.navText}>Go</Text>
-        </TouchableOpacity>
-      </View>
-    </Card>
+        <View style={styles.actions}>
+          <TouchableOpacity
+            style={styles.callBtn}
+            activeOpacity={0.7}
+            onPress={() => Linking.openURL(`tel:${dialNumber.replace(/[\s\-()]/g, '')}`)}
+          >
+            <Ionicons name="call" size={15} color={Theme.colors.onSurface} />
+            <Text style={styles.callText}>
+              {dialNumber === '100' ? '100 · Emergency' : dialNumber}
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.navBtn} activeOpacity={0.8} onPress={openDirections}>
+            <Ionicons name="navigate" size={13} color="#FFFFFF" />
+            <Text style={styles.navText}>Go</Text>
+          </TouchableOpacity>
+        </View>
+      </Card>
+    </TouchableOpacity>
   );
 }
 

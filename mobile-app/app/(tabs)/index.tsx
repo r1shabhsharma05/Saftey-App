@@ -1136,6 +1136,10 @@ export default function TacticalDashboard() {
         JSON.stringify({ id: result.journey.id, viewUrl: result.viewUrl })
       ).catch(() => {});
       showBanner('success', `Journey started — heading to ${place.name}. Share the link so your contacts can follow you.`);
+    } catch {
+      // readEmergencyContacts can throw where postJson cannot — without
+      // this the tap dies silently (unhandled rejection, no banner).
+      showBanner('error', 'Journey could not be started — something went wrong. Try again.');
     } finally {
       setJourneyBusy(false);
     }
@@ -2252,10 +2256,15 @@ export default function TacticalDashboard() {
               );
             })
           ) : (
-            <Card style={styles.bannerCard}>
-              <Ionicons name="shield-outline" size={20} color={Theme.colors.primary} />
-              <Text style={styles.bannerText}>Nearest: {nearestStation}</Text>
-            </Card>
+            <TouchableOpacity
+              activeOpacity={0.85}
+              onPress={() => dispatchSync(CommonActions.navigate('map'))}
+            >
+              <Card style={styles.bannerCard}>
+                <Ionicons name="shield-outline" size={20} color={Theme.colors.primary} />
+                <Text style={styles.bannerText}>Nearest: {nearestStation}</Text>
+              </Card>
+            </TouchableOpacity>
           )}
         </View>
 
