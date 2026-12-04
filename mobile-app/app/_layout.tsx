@@ -99,111 +99,6 @@ const boundaryStyles = StyleSheet.create({
   retryText: { color: '#000', fontSize: 14, fontFamily: 'Manrope_700Bold' },
 });
 
-// TEMP-PROBE round 11 (worker A) — on-screen tap/heartbeat probe.
-// Round 10's probe proved the dead window (seen:0 for ~3 min after
-// sign-in) but could not say WHY: it could not distinguish "listener
-// not attached" from "events never reach the document" from "main
-// thread blocked", it went blind on /guardian (top-level screen,
-// outside the tabs layout) and on synthetic .click() taps (it only
-// counted pointerdown), and it reset to 0 on every full load.
-// This version lives at the ROOT so it covers every screen (login
-// included — the next retest watches it from before sign-in),
-// counts pointerdown + click + touchstart separately, persists the
-// counts in sessionStorage across reloads, counts mounts (a climbing
-// mount count with frozen seen = remount loop), and ticks a 1 s
-// heartbeat proving the JS thread is alive. The heartbeat state
-// lives in this tiny component, so it re-renders only the two probe
-// lines, never the app tree. Remove once the retest names the
-// mechanism — DO NOT ship it: debug overlay, not product UI.
-type ProbeCounts = { seen: number; clicks: number; touch: number; tabPress: number; mounts: number; last: string };
-const PROBE_STORE_KEYS: Record<'seen' | 'clicks' | 'touch' | 'tabPress' | 'mounts', string> = {
-  seen: 'sl-probe-seen',
-  clicks: 'sl-probe-clicks',
-  touch: 'sl-probe-touch',
-  tabPress: 'sl-probe-tabpress',
-  mounts: 'sl-probe-mounts',
-};
-function readProbeCount(kind: keyof typeof PROBE_STORE_KEYS): number {
-  try {
-    if (typeof window === 'undefined') return 0;
-    return Number(window.sessionStorage.getItem(PROBE_STORE_KEYS[kind]) ?? 0) || 0;
-  } catch {
-    return 0;
-  }
-}
-function writeProbeCount(kind: keyof typeof PROBE_STORE_KEYS, value: number): void {
-  try {
-    window.sessionStorage.setItem(PROBE_STORE_KEYS[kind], String(value));
-  } catch {
-    /* storage is best-effort */
-  }
-}
-
-function ProbeOverlay() {
-  const [probe, setProbe] = useState<ProbeCounts>(() => ({
-    seen: readProbeCount('seen'),
-    clicks: readProbeCount('clicks'),
-    touch: readProbeCount('touch'),
-    tabPress: readProbeCount('tabPress'),
-    mounts: readProbeCount('mounts'),
-    last: 'no taps yet',
-  }));
-  const [beat, setBeat] = useState('alive …');
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const mounts = readProbeCount('mounts') + 1;
-    writeProbeCount('mounts', mounts);
-    setProbe((p) => ({ ...p, mounts }));
-    const describe = (e: Event): string => {
-      const t = e.target as HTMLElement | null;
-      const focus = typeof document !== 'undefined' && document.hasFocus() ? 'y' : 'n';
-      return `${t?.tagName ?? '?'}.${typeof t?.className === 'string' ? t.className.slice(0, 40) : ''} @${new Date().toLocaleTimeString()} focus:${focus}`;
-    };
-    const bump = (kind: 'seen' | 'clicks' | 'touch' | 'tabPress', e?: Event) => {
-      const detail = e ? describe(e) : null;
-      setProbe((p) => {
-        const next: ProbeCounts = { ...p, ...(detail ? { last: detail } : {}) };
-        next[kind] += 1;
-        writeProbeCount(kind, next[kind]);
-        return next;
-      });
-    };
-    const onPointer = (e: PointerEvent) => bump('seen', e);
-    const onClick = (e: MouseEvent) => bump('clicks', e);
-    const onTouch = (e: TouchEvent) => bump('touch', e);
-    const onTabPress = () => bump('tabPress');
-    window.addEventListener('pointerdown', onPointer, true);
-    window.addEventListener('click', onClick, true);
-    window.addEventListener('touchstart', onTouch, true);
-    window.addEventListener('safelife:tab-press', onTabPress);
-    const beatTimer = setInterval(() => {
-      const vis = typeof document !== 'undefined' ? document.visibilityState : '?';
-      const focus = typeof document !== 'undefined' && document.hasFocus() ? 'y' : 'n';
-      setBeat(`alive ${new Date().toLocaleTimeString()} ${vis} focus:${focus}`);
-    }, 1000);
-    return () => {
-      window.removeEventListener('pointerdown', onPointer, true);
-      window.removeEventListener('click', onClick, true);
-      window.removeEventListener('touchstart', onTouch, true);
-      window.removeEventListener('safelife:tab-press', onTabPress);
-      clearInterval(beatTimer);
-    };
-  }, []);
-
-  return (
-    <View
-      pointerEvents="none"
-      style={{ position: 'absolute', top: 0, left: 0, right: 0, zIndex: 9999, backgroundColor: 'rgba(0,0,0,0.75)', padding: 6 }}
-    >
-      <Text style={{ color: '#fff', fontSize: 11 }}>
-        PROBE seen:{probe.seen} clicks:{probe.clicks} touch:{probe.touch} tabPress:{probe.tabPress} mounts:{probe.mounts} last:{probe.last}
-      </Text>
-      <Text style={{ color: '#fff', fontSize: 11 }}>{beat}</Text>
-    </View>
-  );
-}
-
 export default function RootLayout() {
   const colorScheme = useColorScheme();
   const router = useRouter();
@@ -480,8 +375,8 @@ export default function RootLayout() {
         {updateRequired ? (
           <ForceUpdateScreen minSupportedVersion={minVersion} latestVersion={latestVersion} />
         ) : null}
-        <ProbeOverlay />
       </RootErrorBoundary>
     </ThemeProvider>
   );
 }
+

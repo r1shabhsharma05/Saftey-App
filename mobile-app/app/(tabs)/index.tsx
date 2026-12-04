@@ -2285,15 +2285,41 @@ export default function TacticalDashboard() {
             <Text style={styles.brandTitle}>SafeLife</Text>
           </View>
           <StatusPill
-            label={status === 'SAFE' ? 'Safe' : 'Alert active'}
+            label={status === 'SAFE' ? 'No active alert' : 'Alert active'}
             color={status === 'SAFE' ? Theme.colors.success : Theme.colors.error}
             pulse={status !== 'SAFE'}
           />
         </View>
 
+        <View style={styles.intro}>
+          <Text style={styles.eyebrow}>PERSONAL SAFETY</Text>
+          <Text style={styles.introTitle}>Emergency tools, in one place.</Text>
+          <Text style={styles.introSub}>
+            Check your location, reach your circle, or find nearby safe places.
+          </Text>
+        </View>
+
         {/* Guardian badge */}
         <View style={styles.badgeRow}>
-          <StatusPill label="Guardian active" color={Theme.colors.success} pulse />
+          <StatusPill
+            label={
+              !guardian
+                ? 'No guardian linked'
+                : guardian.state !== 'verified'
+                  ? 'Verification pending'
+                  : guardian.available
+                    ? 'Guardian available'
+                    : 'Guardian unavailable'
+            }
+            color={
+              guardian?.state === 'verified' && guardian.available
+                ? Theme.colors.success
+                : guardian?.state === 'pending'
+                  ? Theme.colors.warning
+                  : Theme.colors.onSurfaceVariant
+            }
+            pulse={guardian?.state === 'verified' && guardian.available}
+          />
         </View>
 
         {/* SOS feedback banner — styled, in-app, honest. Replaces the
@@ -2393,7 +2419,7 @@ export default function TacticalDashboard() {
               <Text style={styles.sosButtonText}>SOS</Text>
             </TouchableOpacity>
           </Reanimated.View>
-          <Text style={styles.sosButtonSub}>Tap for SOS</Text>
+          <Text style={styles.sosButtonSub}>Tap to review an emergency alert before sending</Text>
           {/* P5: retry-ladder progress — shown while an SOS send is
               working through its attempts. */}
           {sosAttempt && (
@@ -2496,7 +2522,14 @@ export default function TacticalDashboard() {
             },
             { icon: 'navigate', label: 'Rescue', action: handleNavigateNearest },
           ].map((item, idx) => (
-            <TouchableOpacity key={idx} style={styles.actionItem} onPress={item.action} activeOpacity={0.7}>
+            <TouchableOpacity
+              key={idx}
+              style={styles.actionItem}
+              onPress={item.action}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel={item.label}
+            >
               <View style={styles.actionIconBox}>
                 <Ionicons name={item.icon as any} size={22} color={Theme.colors.onSurface} />
               </View>
@@ -2684,49 +2717,55 @@ export default function TacticalDashboard() {
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: Theme.colors.surface },
+  root: { flex: 1, backgroundColor: '#08111F' },
   // Bottom breathing room only — the tab layout's sceneStyle already
   // ends this scroll view at the bar's top edge (104 px), so no
   // clearance padding is needed here.
-  scrollContent: { paddingHorizontal: 20, paddingTop: 60, paddingBottom: 20 },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 },
+  scrollContent: { paddingHorizontal: 20, paddingTop: 34, paddingBottom: 24 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 },
   headerTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  brandTitle: { ...Theme.type.title2, fontSize: 23, color: Theme.colors.onSurface },
-  badgeRow: { alignItems: 'center', marginBottom: 8 },
-  sosWrap: { height: 300, alignItems: 'center', justifyContent: 'center', gap: 14, marginBottom: 20 },
+  brandTitle: { ...Theme.type.title2, fontSize: 24, color: '#F7FAFF' },
+  intro: { marginBottom: 14, gap: 5 },
+  eyebrow: { ...Theme.type.caption2, fontWeight: '700', letterSpacing: 1.6, color: '#78DCE8' },
+  introTitle: { ...Theme.type.title2, fontSize: 24, lineHeight: 30, color: '#F7FAFF' },
+  introSub: { ...Theme.type.footnote, color: '#A6B5C8', lineHeight: 19, maxWidth: 340 },
+  badgeRow: { alignItems: 'flex-start', marginBottom: 4 },
+  sosWrap: { height: 264, alignItems: 'center', justifyContent: 'center', gap: 10, marginBottom: 16 },
   sosRing: {
     position: 'absolute',
-    width: 252,
-    height: 252,
-    borderRadius: 126,
+    width: 224,
+    height: 224,
+    borderRadius: 112,
     borderWidth: 1,
-    borderColor: Theme.colors.error + '33',
+    borderColor: 'rgba(255, 92, 105, 0.32)',
   },
   sosCircle: {
-    width: 220,
-    height: 220,
-    borderRadius: 110,
-    backgroundColor: Theme.colors.errorFill,
+    width: 192,
+    height: 192,
+    borderRadius: 96,
+    backgroundColor: '#D92F45',
+    borderWidth: 6,
+    borderColor: 'rgba(255,255,255,0.12)',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  sosTouch: { flex: 1, width: '100%', alignItems: 'center', justifyContent: 'center', borderRadius: 110 },
-  sosButtonText: { fontSize: 44, fontWeight: '800', color: '#FFFFFF' },
-  sosButtonSub: { ...Theme.type.footnote, color: Theme.colors.onSurfaceVariant },
+  sosTouch: { flex: 1, width: '100%', alignItems: 'center', justifyContent: 'center', borderRadius: 96 },
+  sosButtonText: { fontSize: 42, fontWeight: '800', color: '#FFFFFF', letterSpacing: 1.2 },
+  sosButtonSub: { ...Theme.type.caption1, color: '#A6B5C8', textAlign: 'center', paddingHorizontal: 12 },
   voiceStatusText: { ...Theme.type.footnote, color: Theme.colors.onSurfaceVariant, marginTop: 2 },
-  locationCard: { padding: 18, marginBottom: 18 },
-  cardHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 16, gap: 12 },
+  locationCard: { padding: 16, marginBottom: 18, backgroundColor: '#101C2D', borderColor: 'rgba(255,255,255,0.08)' },
+  cardHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 14, gap: 12 },
   cardTitleBox: { flex: 1 },
   cardTitle: { ...Theme.type.headline, fontSize: 17, color: Theme.colors.onSurface },
   cardSubTitle: { ...Theme.type.body, fontSize: 12, color: Theme.colors.onSurfaceVariant, marginTop: 2 },
   coordsRow: { flexDirection: 'row', gap: 10 },
   coordBox: {
     flex: 1,
-    backgroundColor: Theme.colors.surfaceContainerLow,
-    padding: 12,
-    borderRadius: 14,
+    backgroundColor: '#0B1524',
+    padding: 10,
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: Theme.colors.outlineVariant,
+    borderColor: 'rgba(255,255,255,0.07)',
   },
   coordLabel: { ...Theme.type.caption2, fontWeight: '600', color: Theme.colors.onSurfaceVariant, marginBottom: 5 },
   coordValue: { ...Theme.type.headline, fontSize: 13, color: Theme.colors.onSurface },
@@ -2754,10 +2793,10 @@ const styles = StyleSheet.create({
   actionsGrid: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 22, paddingHorizontal: 4 },
   actionItem: { alignItems: 'center', gap: 8 },
   actionIconBox: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    backgroundColor: Theme.colors.systemFill,
+    width: 52,
+    height: 52,
+    borderRadius: 17,
+    backgroundColor: '#152238',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -2787,3 +2826,4 @@ const styles = StyleSheet.create({
   sosBannerActions: { flexDirection: 'row', gap: 18, marginTop: 10 },
   sosBannerAction: { ...Theme.type.caption1, fontSize: 12, color: Theme.colors.primaryText, fontWeight: 'bold' },
 });
+

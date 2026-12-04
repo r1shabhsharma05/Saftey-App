@@ -9,9 +9,6 @@ import { Theme } from '@/constants/theme';
  * detached pill, hairline border, cyan glow, active icon in a tinted orb.
  */
 export default function TabLayout() {
-  // TEMP-PROBE lives in app/_layout.tsx now (root) — it covers every
-  // screen, including /guardian; the tabPress handlers below only
-  // dispatch the 'safelife:tab-press' event the root probe counts.
   return (
     <Tabs
       screenOptions={{
@@ -40,16 +37,6 @@ export default function TabLayout() {
     >
       <Tabs.Screen
         name="index"
-        listeners={() => ({
-          // TEMP-PROBE round 11: GUARDIAN had no tabPress listener, so
-          // its taps raised "seen" only. Count only — no preventDefault,
-          // the default press still runs (index is the initial route,
-          // always mounted, so it never needed the PRELOAD/NAVIGATE
-          // workaround MAP/PROFILE have).
-          tabPress: () => {
-            if (typeof window !== 'undefined') window.dispatchEvent(new Event('safelife:tab-press'));
-          },
-        })}
         options={{
           title: 'GUARDIAN',
           tabBarIcon: ({ color, focused }) => (
@@ -88,8 +75,6 @@ export default function TabLayout() {
               | undefined;
             if (!parent?.dispatchSync) return;
             try {
-              // TEMP-PROBE round 11: count the tap in the root probe.
-              if (typeof window !== 'undefined') window.dispatchEvent(new Event('safelife:tab-press'));
               const tabsKey = navigation.getState().key;
               parent.dispatchSync({ type: 'PRELOAD', payload: { name: 'map' }, target: tabsKey });
               parent.dispatchSync({ ...CommonActions.navigate('map'), target: tabsKey });
@@ -151,8 +136,6 @@ export default function TabLayout() {
               | undefined;
             if (!parent?.dispatchSync) return;
             try {
-              // TEMP-PROBE round 11: count the tap in the root probe.
-              if (typeof window !== 'undefined') window.dispatchEvent(new Event('safelife:tab-press'));
               const tabsKey = navigation.getState().key;
               parent.dispatchSync({ type: 'PRELOAD', payload: { name: 'explore' }, target: tabsKey });
               parent.dispatchSync({ ...CommonActions.navigate('explore'), target: tabsKey });
@@ -231,3 +214,4 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(0, 227, 253, 0.25)',
   },
 });
+

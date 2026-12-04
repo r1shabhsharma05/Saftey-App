@@ -19,6 +19,7 @@ import { Theme } from '@/constants/theme';
 import { getBackendUrl } from '@/utils/backendUrl';
 import { calculateDistance } from '@/utils/escapeLogic';
 import { getFastFix, getFreshFix } from '@/utils/location';
+import { fetchSafeMapPlaces, type SafeMapPlacesSource } from '@/utils/safeMapPlaces';
 
 const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map';
 const MAX_URL_PLACES = 50;
@@ -86,16 +87,27 @@ export default function SafeMapScreen() {
   // Round 9: has the iframe's page finished loading (so a postMessage
   // will be heard), and a pins payload waiting for that load.
   const iframeLoadedRef = useRef(false);
-  const forwardOnLoadRef = useRef<{ lat: number; lng: number; places: MapPlace[]; gen: number } | null>(null);
+  const forwardOnLoadRef = useRef<{
+    lat: number;
+    lng: number;
+    places: MapPlace[];
+    source: SafeMapPlacesSource;
+    gen: number;
+  } | null>(null);
   // Round 10: monotonic generation for places payloads — the iframe
   // drops any payload older than the latest it applied, so a slow
   // setup-Delhi predict can never overwrite a Mathura re-seed.
   const placesGenRef = useRef(0);
-  const makePlacesPayload = (lat: number, lng: number, places: MapPlace[]) => ({
+  const makePlacesPayload = (
+    lat: number,
+    lng: number,
+    places: MapPlace[],
+    source: SafeMapPlacesSource = 'google-places'
+  ) => ({
     lat,
     lng,
     places,
-    source: 'google-places' as const,
+    source,
     gen: ++placesGenRef.current,
   });
 
@@ -165,18 +177,13 @@ export default function SafeMapScreen() {
         seedRef.current = { lat: fix.latitude, lng: fix.longitude };
         void (async () => {
           try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 15000);
-            const res = await fetch(
-              `${getBackendUrl()}/safe-places/predict?lat=${fix.latitude}&lng=${fix.longitude}`,
-              { signal: controller.signal }
+            const result = await fetchSafeMapPlaces(fix.latitude, fix.longitude);
+            const payload = makePlacesPayload(
+              fix.latitude,
+              fix.longitude,
+              result.places,
+              result.source
             );
-            clearTimeout(timer);
-            if (!res.ok) return;
-            const data: unknown = await res.json();
-            const places = toMapPlaces((data as { places?: unknown })?.places);
-            if (places.length === 0) return;
-            const payload = makePlacesPayload(fix.latitude, fix.longitude, places);
             const live = iframeRef.current;
             if (live && iframeLoadedRef.current) {
               live.contentWindow?.postMessage(payload, '*');
@@ -189,20 +196,20 @@ export default function SafeMapScreen() {
           }
         })();
       });
-      // Round 10: no cached fix on a direct-URL load (the cache is
-      // memory-only on web, and getLastKnownPositionAsync returns null
-      // in a browser) — wait up to 30 s for a real fix instead of
-      // painting the Delhi default. getFreshFix takes the timeout
-      // (8 s default); the background refine above already timed out
-      // by the time this runs, so there is no duplicate callback.
       let fix = fast;
-      if (!fix) fix = await getFreshFix(30000);
-      if (fix) {
-        lat = fix.latitude;
-        lng = fix.longitude;
-        fixAgeMs = Date.now() - fix.timestamp;
+      if (!fix) {
+        if (cancelled) return;
+        // Show the map immediately. The embedded page asks this host for
+        // one real fix; it never paints default-city pins as local data.
+        seedRef.current = null;
+        setMapUrl(base);
+        paintedSeedRef.current = null;
+        return;
       }
-      seedRef.current = fix ? { lat, lng } : null;
+      lat = fix.latitude;
+      lng = fix.longitude;
+      fixAgeMs = Date.now() - fix.timestamp;
+      seedRef.current = { lat, lng };
 
       // The cache is a bare array — no location, no timestamp — so it
       // can be pins fetched somewhere else entirely (1 Dec retest:
@@ -223,8 +230,7 @@ export default function SafeMapScreen() {
       // Round 10: without a real fix there is no centre to measure
       // nearness from — drop the cached pins outright; the page's own
       // geolocation chain supplies live pins for the real fix.
-      if (!fix) places = [];
-      else if (places.length > 0) {
+      if (places.length > 0) {
         const nearestM = Math.min(
           ...places.map((p) => calculateDistance(lat, lng, p.lat, p.lng))
         );
@@ -232,22 +238,12 @@ export default function SafeMapScreen() {
       }
 
       if (cancelled) return;
-      if (!fix) {
-        // Round 10: Delhi is never a seed — only a last-resort camera
-        // centre inside the page, with no places fetch. Paint the bare
-        // URL (no lat/lng params) so readInput() returns source
-        // 'default' and the iframe's own locateMe + loadPlacesFor run
-        // on the real fix when it lands.
-        setMapUrl(base);
-        paintedSeedRef.current = null;
-        return;
-      }
       const params = `lat=${lat}&lng=${lng}${fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : ''}`;
       // Provenance rides with the pins: predict pins are labelled
       // 'via Google Places' by the page; cache pins stay unverified.
-      const buildUrl = (pls: MapPlace[], source?: 'google-places') =>
+      const buildUrl = (pls: MapPlace[], source?: SafeMapPlacesSource) =>
         pls.length > 0
-          ? `${base}?${params}&places=${encodeURIComponent(JSON.stringify(pls))}${source === 'google-places' ? '&placesSource=google-places' : ''}`
+          ? `${base}?${params}&places=${encodeURIComponent(JSON.stringify(pls))}${source ? `&placesSource=${source}` : ''}`
           : `${base}?${params}`;
       // Paint now with whatever we have (cached places or none) —
       // the predict fetch below must not hold the first paint hostage.
@@ -270,18 +266,10 @@ export default function SafeMapScreen() {
       // the map.
       {
         try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 15000);
-          const res = await fetch(
-            `${getBackendUrl()}/safe-places/predict?lat=${lat}&lng=${lng}`,
-            { signal: controller.signal }
-          );
-          clearTimeout(timer);
-          if (res.ok) {
-            const data: unknown = await res.json();
-            const fetched = toMapPlaces((data as { places?: unknown })?.places);
-            if (fetched.length > 0 && !cancelled) {
-              const payload = makePlacesPayload(lat, lng, fetched);
+          const result = await fetchSafeMapPlaces(lat, lng);
+          if (!cancelled) {
+              const fetched = result.places;
+              const payload = makePlacesPayload(lat, lng, fetched, result.source);
               const frame = iframeRef.current;
               if (frame && iframeLoadedRef.current) {
                 frame.contentWindow?.postMessage(payload, '*');
@@ -292,9 +280,8 @@ export default function SafeMapScreen() {
               } else {
                 // No iframe yet (predict beat the first paint) —
                 // fall back to the URL transport for this one load.
-                setMapUrl(buildUrl(fetched, 'google-places'));
+                setMapUrl(buildUrl(fetched, result.source));
               }
-            }
           }
         } catch {
           // Predict unavailable — the painted URL (cached pins, or
@@ -329,7 +316,7 @@ export default function SafeMapScreen() {
       const pending = forwardOnLoadRef.current;
       if (pending) {
         forwardOnLoadRef.current = null;
-        iframe.contentWindow?.postMessage({ ...pending, source: 'google-places' }, '*');
+        iframe.contentWindow?.postMessage(pending, '*');
         return;
       }
     };
@@ -385,44 +372,47 @@ export default function SafeMapScreen() {
       // lives here. The payload carries locate:true so the page
       // recentres on the fix instead of treating it as a background
       // refine. A failed lookup answers 'locate-error' — never silence.
-      const forwardPlacesFor = (lat: number, lng: number) => {
+      const forwardPlacesFor = (lat: number, lng: number, locate = false) => {
         void (async () => {
           try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 15000);
-            const res = await fetch(
-              `${getBackendUrl()}/safe-places/predict?lat=${lat}&lng=${lng}`,
-              { signal: controller.signal }
-            );
-            clearTimeout(timer);
-            if (!res.ok) throw new Error(`predict ${res.status}`);
-            const data: unknown = await res.json();
-            const places = toMapPlaces((data as { places?: unknown })?.places);
-            if (places.length === 0) throw new Error('predict empty');
+            const result = await fetchSafeMapPlaces(lat, lng);
             frame.contentWindow?.postMessage(
-              { ...makePlacesPayload(lat, lng, places), locate: true },
+              {
+                ...makePlacesPayload(lat, lng, result.places, result.source),
+                ...(locate ? { locate: true } : {}),
+              },
               '*'
             );
           } catch {
-            frame.contentWindow?.postMessage({ type: 'locate-error', reason: 'predict-failed' }, '*');
+            frame.contentWindow?.postMessage({ type: 'locate-error', reason: 'places-unavailable' }, '*');
           }
         })();
       };
-      const msg = d as { type?: unknown; id?: unknown; place?: { lat?: unknown; lng?: unknown } };
+      const msg = d as {
+        type?: unknown;
+        id?: unknown;
+        manual?: unknown;
+        place?: { lat?: unknown; lng?: unknown };
+      };
+      if (msg && msg.type === 'places-request') {
+        const seed = seedRef.current;
+        if (seed) forwardPlacesFor(seed.lat, seed.lng);
+        return;
+      }
       // Round 11: the sandboxed iframe cannot use geolocation, so its
       // "Find my location" asks the parent for the app's live fix.
       // Prefer the seed the app already holds; on a cold load with no
       // seed yet, take one fresh fix, else answer 'locate-error'.
       if (msg && msg.type === 'locate-request') {
         const seed = seedRef.current;
-        if (seed) {
-          forwardPlacesFor(seed.lat, seed.lng);
+        if (seed && msg.manual !== true) {
+          forwardPlacesFor(seed.lat, seed.lng, true);
           return;
         }
         void getFreshFix(8000).then((fresh) => {
           if (fresh) {
             seedRef.current = { lat: fresh.latitude, lng: fresh.longitude };
-            forwardPlacesFor(fresh.latitude, fresh.longitude);
+            forwardPlacesFor(fresh.latitude, fresh.longitude, true);
           } else {
             frame.contentWindow?.postMessage({ type: 'locate-error', reason: 'no-fix' }, '*');
           }
@@ -513,3 +503,4 @@ const styles = StyleSheet.create({
   errorTitle: { color: '#fff', fontSize: 18, fontWeight: '700' },
   errorText: { color: Theme.colors.onSurfaceVariant, marginTop: 8, textAlign: 'center', fontSize: 14 },
 });
+

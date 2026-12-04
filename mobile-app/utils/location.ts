@@ -45,6 +45,7 @@ const PERSIST_MIN_MOVE_DEG = 0.00045;
 let memoryCache: CachedFix | null = null;
 let lastPersistedFix: CachedFix | null = null;
 let lastPersistAtMs = 0;
+let freshFixInFlight: Promise<CachedFix | null> | null = null;
 
 /** One writer for the cache (memory always; SecureStore throttled —
  * see the header note — same shape the dashboard seed already
@@ -104,24 +105,39 @@ export const getLastKnownFix = async (): Promise<CachedFix | null> => {
   }
 };
 
-/** Awaited fresh fix, Balanced accuracy, short timeout. Never throws. */
-export const getFreshFix = async (timeoutMs = FRESH_TIMEOUT_MS): Promise<CachedFix | null> => {
-  try {
-    const fresh = await Promise.race([
-      Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
-    ]);
-    if (!fresh) return null;
-    const fix: CachedFix = {
-      latitude: fresh.coords.latitude,
-      longitude: fresh.coords.longitude,
-      timestamp: Date.now(),
-    };
-    await cacheFix(fix);
-    return fix;
-  } catch {
-    return null;
-  }
+/** Awaited fresh fix, Balanced accuracy, short timeout. Concurrent callers share one GPS request. */
+export const getFreshFix = (timeoutMs = FRESH_TIMEOUT_MS): Promise<CachedFix | null> => {
+  if (freshFixInFlight) return freshFixInFlight;
+
+  const request = (async (): Promise<CachedFix | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const fresh = await Promise.race([
+        Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs);
+        }),
+      ]);
+      if (!fresh) return null;
+      const fix: CachedFix = {
+        latitude: fresh.coords.latitude,
+        longitude: fresh.coords.longitude,
+        timestamp: Date.now(),
+      };
+      await cacheFix(fix);
+      return fix;
+    } catch {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  })();
+
+  freshFixInFlight = request;
+  void request.finally(() => {
+    if (freshFixInFlight === request) freshFixInFlight = null;
+  });
+  return request;
 };
 
 /** Fire-and-forget refine: fresh fix in the background, cached on arrival.
@@ -152,3 +168,4 @@ export const getLivePinFix = async (): Promise<CachedFix | null> => {
   }
   return getFreshFix();
 };
+
