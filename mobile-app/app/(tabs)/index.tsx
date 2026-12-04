@@ -1,1195 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
-import {
-  View,
-  Text,
-  TouchableOpacity,
-  StyleSheet,
-  Alert,
-  ActivityIndicator,
-  AppState,
-  Linking,
-  Platform,
-  ScrollView,
-  Share,
-} from 'react-native';
-import Reanimated, { useSharedValue, useAnimatedStyle, withTiming } from 'react-native-reanimated';
-import { Ionicons } from '@expo/vector-icons';
-import * as Haptics from 'expo-haptics';
-import * as Location from 'expo-location';
-import * as Battery from 'expo-battery';
-import { Accelerometer } from 'expo-sensors';
-import { useRouter, useFocusEffect, useNavigation } from 'expo-router';
-import { CommonActions, type NavigationAction } from '@react-navigation/native';
-import { supabase } from '../../utils/supabase';
-import { ensureProfile } from '../../utils/auth';
-import { getBackendUrl } from '../../utils/backendUrl';
-import { cacheFix, getFastFix, readCachedFix } from '../../utils/location';
-import { Theme } from '../../constants/theme';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import NetInfo from '@react-native-community/netinfo';
-import { getAuthHeaders } from '../../utils/apiAuth';
-import { showAppDialog } from '../../utils/dialog';
-import { secureGetItem, secureSetItem, secureRemoveItem } from '../../utils/secureStorage';
-import AlertActiveView from '../../components/AlertActiveView';
-import { rankSafePlaces, calculateBearing, calculateDistance, getCardinalDirection, withSafety, isValidSafety, scoreRouteLocal, combineRouteSafety, sanitizePhone } from '../../utils/escapeLogic';
-import type { SafePlace, SafetyScore } from '../../utils/escapeLogic';
-import JourneyCard from '../../components/JourneyCard';
-import GuardianCard from '../../components/GuardianCard';
-import {
-  GUARDIAN_STORAGE_KEY,
-  fetchGuardian,
-  isValidAlertGuardians,
-  sendAlertMessage,
-  type AlertGuardiansSummary,
-  type Guardian,
-} from '../../utils/guardian';
-import {
-  JOURNEY_STORAGE_KEY,
-  buildShareText,
-  answerCheckIn,
-  createJourney,
-  endJourney,
-  fetchJourney,
-  postJourneyLocation,
-  type Journey,
-} from '../../utils/journey';
-import { decideBatteryAlert, buildQueuedBatteryAlertPayload, BATTERY_LOW_THRESHOLD, BATTERY_FINAL_THRESHOLD, BATTERY_REARM_LEVEL } from '../../utils/batteryAlerts';
-import { createShakeDetector } from '../../utils/shakeTrigger';
-import { startForceUpdateWatcher, type VersionCheckResult } from '../../utils/forceUpdate';
-import ForceUpdateScreen from '../../components/ForceUpdateScreen';
-import StealthCamera from '../../components/StealthCamera';
-import StealthAudioRecorder from '../../components/StealthAudioRecorder';
-import { enqueueEvidenceChunk, flushEvidenceQueue } from '../../utils/evidenceQueue';
-import type { EvidenceKind } from '../../utils/evidenceChunks';
-import type { SosTriggerSource } from '../../utils/voiceTrigger';
-import { startVoiceListener, type VoiceListenerStatus } from '../../utils/voiceListener';
-import Card from '../../components/ui/Card';
-import StatusPill from '../../components/ui/StatusPill';
-import SectionHeader from '../../components/ui/SectionHeader';
-import SafeHubCard from '../../components/ui/SafeHubCard';
-import PoliceStationCard from '../../components/ui/PoliceStationCard';
-
-// P4: the route card loads only when a route is ready to show,
-// not in the home entry chunk.
-const RouteMap = lazy(() => import('../../components/RouteMap'));
-
-// Backend URL comes from EXPO_PUBLIC_BACKEND_URL (see .env.example).
-// Resolved eagerly: a missing/insecure URL throws a clear config error at
-// screen load instead of silently falling back to plaintext HTTP.
-const BACKEND_URL = getBackendUrl();
-
-// P5: profile cache key shared with the profile tab (explore.tsx) —
-// one row, one key, so home and profile never show different names.
-const PROFILE_CACHE_KEY = 'cachedProfile';
-
-// Round 9 (defect 3): Google Places predict is the single source of
-// truth for every home surface; the Overpass chain stays only as the
-// fallback. The stamped cache is what keeps predict inside its daily
-// quota (~100/day per method, ~25 full predictions/day, backend N-03
-// grid cache 5 min): a fresh entry for this fix is reused, so predict
-// is bought at most once per 5 min per fix, never on every load.
-const SAFE_PLACES_CACHE_TTL_MS = 5 * 60 * 1000;
-const SAFE_PLACES_CACHE_MAX_DIST_M = 5_000; // ~5 km — same guard as map.web.tsx:118-123
-
-// Round 11 (defect 4): the Route-to-safety card is frozen per
-// destination. GET /route races two OSRM hosts with Promise.any and
-// they disagree for identical coords — measured 5 Dec for the same
-// fix→SKS pair: project-osrm /foot answered (3770 m, 214 s) while
-// FOSSGIS routed-foot answered (6498 m, 5199 s). Every fresh fetch
-// is a coin toss between "4.0 km · 4 min" and "6.5 km · 1 hr 27 min",
-// and the badge swings 87↔67 with the duration. The entry below
-// holds the first sane answer (30 min / 500 m) and pins the pick in
-// the same entry: SKS (university, 3.6 km × 0.65 = 2.34) and Police
-// Jait (4.2 km × 0.6 = 2.52) sit ~180 m apart in perceived distance,
-// so any re-annotation flips the winner without a pin.
-const ROUTE_CARD_CACHE_KEY = 'routeCardCache';
-const ROUTE_CARD_TTL_MS = 30 * 60 * 1000;
-const ROUTE_CARD_MAX_MOVE_M = 500;
-// Walking floor: 80 m/min (~4.8 km/h). A /route answer faster than
-// this is not a walk — 214 s for 3770 m is car speed — so the
-// displayed time is never faster than the distance allows.
-const WALK_M_PER_MIN = 80;
-
-type RouteCardCacheEntry = {
-  placeId: string;
-  originLat: number;
-  originLng: number;
-  distanceM: number;
-  durationS: number;
-  coordinates: [number, number][];
-  exposureSafety: SafetyScore | null;
-  combinedSafety: SafetyScore | null;
-  ts: number;
-};
-
-// A corrupt or partial entry is dropped, never trusted — same rule
-// as the places cache above.
-const parseRouteCardCache = (raw: string | null): RouteCardCacheEntry | null => {
-  if (!raw) return null;
-  try {
-    const p = JSON.parse(raw);
-    if (
-      !p ||
-      typeof p.placeId !== 'string' ||
-      !Number.isFinite(p.originLat) ||
-      !Number.isFinite(p.originLng) ||
-      !Number.isFinite(p.distanceM) ||
-      !Number.isFinite(p.durationS) ||
-      !Array.isArray(p.coordinates) ||
-      !Number.isFinite(p.ts)
-    ) {
-      return null;
-    }
-    return {
-      ...p,
-      exposureSafety: isValidSafety(p.exposureSafety) ? p.exposureSafety : null,
-      combinedSafety: isValidSafety(p.combinedSafety) ? p.combinedSafety : null,
-    };
-  } catch {
-    return null;
-  }
-};
-
-// Fresh = written < 30 min ago within 500 m of the pin origin. Past
-// either bound the card refetches: a walk that far genuinely changes
-// the route, and a stale pin must not send the user to a place a
-// nearer one has since replaced.
-const routeCardCacheIsFresh = (entry: RouteCardCacheEntry, lat: string, lng: string): boolean =>
-  Date.now() - entry.ts < ROUTE_CARD_TTL_MS &&
-  calculateDistance(entry.originLat, entry.originLng, parseFloat(lat), parseFloat(lng)) <=
-    ROUTE_CARD_MAX_MOVE_M;
-
-// A place is a directions target only when it has a real name: the
-// Overpass fallback names an unnamed element after its category
-// ("POLICE"), and Google directions labels bare coordinates with the
-// nearest named POI instead (round-9 retest: an unnamed OSM police
-// node opened as "Axis Bank ATM"). Predict places always carry a
-// Google-verified name, so they pass.
-const isNamedPlace = (p: any): boolean => {
-  const name = typeof p?.name === 'string' ? p.name.trim() : '';
-  if (!name) return false;
-  return name.toUpperCase() !== String(p?.category || '').toUpperCase();
-};
-
-// The cache entry is stamped {lat, lng, ts, places}. A bare array is
-// the pre-round-9 shape (accepted for instant load, never trusted for
-// freshness); anything else unparseable is dropped, never trusted.
-const parseSafePlacesCache = (
-  raw: string | null,
-): { lat: number; lng: number; ts: number; places: any[] } | any[] | null => {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed;
-    if (parsed && Array.isArray(parsed.places)) return parsed;
-    return null;
-  } catch {
-    return null;
-  }
-};
-
-// Fresh = written < 5 min ago within 5 km of this fix. A moved or
-// aged entry is dropped, same rule everywhere (see map.web.tsx).
-const cacheEntryIsFreshFor = (
-  entry: { lat: number; lng: number; ts: number; places: any[] },
-  lat: string,
-  lng: string,
-): boolean =>
-  Number.isFinite(entry.lat) &&
-  Number.isFinite(entry.lng) &&
-  Number.isFinite(entry.ts) &&
-  Date.now() - entry.ts < SAFE_PLACES_CACHE_TTL_MS &&
-  calculateDistance(entry.lat, entry.lng, parseFloat(lat), parseFloat(lng)) <=
-    SAFE_PLACES_CACHE_MAX_DIST_M;
-
-export default function TacticalDashboard() {
-  const router = useRouter();
-  // WHY: the queued router.push can sit behind a still-pending cold-start
-  // navigation while the tab stays put — the first "Map" quick-action tap
-  // is silently lost. dispatchSync bypasses the routing queue (same path
-  // the tab bar's tabPress listener uses). It exists on the runtime
-  // navigation object (expo-router 58.0.31 useNavigationCache) but not
-  // in the public NavigationProp type, hence the cast.
-  const dispatchSync = (
-    useNavigation() as unknown as { dispatchSync: (action: NavigationAction) => void }
-  ).dispatchSync;
-  // --- States ---
-  const [status, setStatus] = useState<'SAFE' | 'ALERT ACTIVE'>('SAFE');
-  const [lat, setLat] = useState<string>('Loading...');
-  const [lng, setLng] = useState<string>('Loading...');
-  const [batteryLevel, setBatteryLevel] = useState(0);
-  // Render mirror of batteryKnownRef: the ref gates logic, this state
-  // drives the card — without it the card can only render the clamped
-  // 0, which reads as a dead battery on devices that report -1.
-  const [batteryKnown, setBatteryKnown] = useState(false);
-  // D11: charging state gates battery alerts (a plugged-in phone at
-  // 10% is not dying). null = the OS cannot say; unknown never blocks.
-  const [batteryCharging, setBatteryCharging] = useState<boolean | null>(null);
-  // Ref mirrors for the battery-alert effect and queue flushes, whose
-  // callbacks close over stale state: the level/state/status mirrors
-  // stay current between renders.
-  const batteryLevelRef = useRef(0);
-  const batteryChargingRef = useRef<boolean | null>(null);
-  // expo-battery returns -1 where the level is unknowable; the state
-  // clamps that to 0 (pre-existing SOS behaviour), so D11 gates on
-  // this flag instead of trusting 0% as a real reading.
-  const batteryKnownRef = useRef(false);
-  const statusRef = useRef<'SAFE' | 'ALERT ACTIVE'>('SAFE');
-  const activeAlertIdRef = useRef<string | null>(null);
-  const latRef = useRef('Loading...');
-  const lngRef = useRef('Loading...');
-  // D11 dedupe: low warning sent once per discharge cycle (persisted
-  // so a restart at 12% does not re-warn); final burst sent once per
-  // active alert (in-memory — an alert lives in one session).
-  const lowBatterySentRef = useRef(false);
-  const finalBurstSentRef = useRef<string | null>(null);
-  const batteryAlertInFlightRef = useRef(false);
-  // Drives the one final-burst line in AlertActiveView: sent, failed,
-  // or null (no burst attempted yet / no alert active).
-  const [batteryFinalStatus, setBatteryFinalStatus] = useState<'sent' | 'failed' | null>(null);
-  const [isMoving, setIsMoving] = useState(false);
-  const [userData, setUserData] = useState<any>(null);
-  // P5: same stale-while-revalidate cache key the profile tab uses
-  // (explore.tsx) — the last profile renders instantly on mount and
-  // the network refreshes it behind. The ref guards the cross-account
-  // case: a cached row from another account must never flash as this user's.
-  const shownUserIdRef = useRef<string | null>(null);
-  const [nearestStation, setNearestStation] = useState('Searching...');
-  const [isLoading, setIsLoading] = useState(false);
-  const [cachedSafePlaces, setCachedSafePlaces] = useState<any[]>([]);
-  // Ref mirror of cachedSafePlaces: the location-watch callback chain
-  // closes over first-render state, so the 3-minute refresh check read
-  // a forever-stale [] and refetched on the 30s cadence all session.
-  const cachedPlacesRef = useRef<any[]>([]);
-  const updateCachedPlaces = (places: any[]) => {
-    // D15: every place carries a safety score — restored pre-D15 cache
-    // entries (no safety yet) get a local one; valid scores pass through.
-    // (M3) Phones are revalidated on restore too: a cached place from
-    // before the allowlist (or a tampered cache) must not reach tel:.
-    const scored = places.map((p) => withSafety({ ...p, phone: sanitizePhone(p.phone) }));
-    cachedPlacesRef.current = scored;
-    setCachedSafePlaces(scored);
-  };
-  // Double-tap guard for SOS (see sendSOSAlert).
-  const sosInFlightRef = useRef(false);
-  // D28 shake detector: kept in a ref so re-subscribing the
-  // accelerometer (on every location fix, see below) never resets
-  // the peaks counted so far mid-shake.
-  const shakeDetectorRef = useRef(createShakeDetector());
-  // D26 evidence-upload flush guard (the queue itself guards too;
-  // this one stops duplicate flushes from the two listeners).
-  const evidenceFlushInFlightRef = useRef(false);
-  // Last live-tracking update sent to the backend (F2): position +
-  // timestamp, so updates go out on movement, not on every GPS tick.
-  const lastTrackRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
-  // Drives the Safe Hubs card: without it a failed Overpass fetch left the
-  // "Scanning…" spinner on screen forever.
-  const [safePlacesState, setSafePlacesState] = useState<'loading' | 'ready' | 'empty' | 'error'>('loading');
-  // Styled in-app SOS feedback. SOS results used to surface through
-  // raw system Alert.alert dialogs — grey, unstyled, and with a
-  // misleading "check the backend URL" message on any network hiccup.
-  const [sosBanner, setSosBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
-  // P5: SOS retry progress — the ladder (3 attempts, up to ~37 s)
-  // used to run silent behind the spinner; the user now sees which
-  // attempt is in flight. Null when no SOS send is running.
-  const [sosAttempt, setSosAttempt] = useState<{ attempt: number; total: number } | null>(null);
-  const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showBanner = (kind: 'success' | 'error', text: string) => {
-    setSosBanner({ kind, text });
-    if (bannerTimer.current) clearTimeout(bannerTimer.current);
-    if (kind === 'success') {
-      bannerTimer.current = setTimeout(() => setSosBanner(null), 7000);
-    }
-  };
-  const [locationError, setLocationError] = useState<string | null>(null);
-  // D5 outbox hardening — what the D4 engine returns for one SOS:
-  // `reached` (the server accepted the alert, even on total delivery
-  // failure) vs a transport failure (the alert never left the phone).
-  // The distinction decides whether the phone may re-send: a reached
-  // alert is server-owned (its QStash retry is the server's job), so
-  // re-POSTing it would create a duplicate SOS. Only a never-reached
-  // alert goes into the local queue.
-  type AlertPostResult = {
-    reached: boolean;
-    success: boolean;
-    alertId: string | null;
-    delivery: any[] | null;
-    retry: { queued?: boolean; reason?: string } | null;
-  };
-  type QueuedSOS = {
-    payload: Record<string, unknown>;
-    queuedAt: number;
-    attempts: number;
-    nextRetryAt: number;
-  };
-  // Local-queue backoff between flush attempts (30s → 2m → 5m → 15m,
-  // capped): the queue must not hammer a flaky link, and a flush
-  // attempt is only meaningful when connectivity has returned.
-  const QUEUE_BACKOFF_MS = [30000, 120000, 300000, 900000];
-  // The alert the delivery-status UI polls (D4 GET /alert/:id) and the
-  // receipts it shows. Null until an SOS has reached the server.
-  const [activeAlertId, setActiveAlertId] = useState<string | null>(null);
-  const [deliveryReceipts, setDeliveryReceipts] = useState<any[] | null>(null);
-  // D21: the guardian summary polled with the receipts — who was
-  // notified, who accepted, their live pins, preset messages.
-  const [alertGuardians, setAlertGuardians] = useState<AlertGuardiansSummary | null>(null);
-  // D10: distinct contact confirmations + escalation schedule/runs,
-  // polled with the receipts — the victim sees whether anyone has
-  // confirmed and whether the ladder is still running.
-  const [ackCount, setAckCount] = useState<number>(0);
-  const [escalation, setEscalation] = useState<any | null>(null);
-  // D16: Journey Guardian — the active trip, or null. journeyRef
-  // mirrors it for the location effect, whose callback closes over
-  // stale state; journeyViewUrl is the signed share link returned
-  // at create time (persisted with the id so sharing survives a
-  // restart); journeyDistanceM is the live distance to the
-  // destination, recomputed on each posted position.
-  const [journey, setJourney] = useState<Journey | null>(null);
-  const [journeyBusy, setJourneyBusy] = useState(false);
-  const [checkInBusy, setCheckInBusy] = useState(false);
-  const [journeyViewUrl, setJourneyViewUrl] = useState<string | null>(null);
-  const [journeyDistanceM, setJourneyDistanceM] = useState<number | null>(null);
-  const journeyRef = useRef<Journey | null>(null);
-  const lastJourneyTrackRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
-  // D19: Guardian Network — the guardian record, or null. Refreshed
-  // whenever the tab regains focus (the guardian screen edits it) and
-  // on mount, restored from SecureStore like the journey.
-  const [guardian, setGuardian] = useState<Guardian | null>(null);
-  useFocusEffect(
-    useCallback(() => {
-      let cancelled = false;
-      (async () => {
-        try {
-          const raw = await secureGetItem(GUARDIAN_STORAGE_KEY);
-          const stored = raw ? JSON.parse(raw) : null;
-          if (!stored || typeof stored.id !== 'string') return;
-          const live = await fetchGuardian(BACKEND_URL, stored.id);
-          if (live && !cancelled) setGuardian(live);
-        } catch {
-          /* restore is best-effort */
-        }
-      })();
-      return () => {
-        cancelled = true;
-      };
-    }, [])
-  );
-  // D14: in-app walking route to the nearest-best safe place (OSRM via
-  // GET /route). routeKeyRef rounds the position to ~100 m so the route
-  // refetches only when the user actually moves, not on every GPS tick;
-  // routeInFlightRef stops a GPS tick mid-fetch from launching a second
-  // identical request.
-  const [route, setRoute] = useState<{ coordinates: [number, number][]; distanceM: number; durationS: number; safety?: SafetyScore } | null>(null);
-  const [routeState, setRouteState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
-  const routeKeyRef = useRef('');
-  const routeInFlightRef = useRef(false);
-  // Round 11 (defect 4): the frozen route card, loaded once on mount
-  // (the pin + figures survive reloads — that is the whole point).
-  const [routeCardCache, setRouteCardCache] = useState<RouteCardCacheEntry | null>(null);
-  // The combined badge that rode with the frozen figures — the live
-  // combine would re-derive it from a fresh place score and drift.
-  const [frozenRouteSafety, setFrozenRouteSafety] = useState<SafetyScore | null>(null);
-  // Whether a never-reached SOS sits in the local queue — drives the
-  // persistent "SOS queued" pill (a dismissed banner must not hide
-  // that an SOS is still unsent).
-  const [queuedSOS, setQueuedSOS] = useState(false);
-  // NetInfo + AppState can fire flushes at the same moment; without
-  // this guard the same queued SOS would be POSTed twice.
-  const flushInFlightRef = useRef(false);
-  // M-10: cancel generation. handleCancelQueuedSOS bumps this; a
-  // flush captures it at start and checks it after the POST — a
-  // cancel that lands mid-flight must neither resurrect the queue
-  // entry nor report a success for an SOS the user stopped.
-  const cancelGenerationRef = useRef(0);
-  // M-13: a foreground re-check that finds this build below the min
-  // blocks the tab with the same no-bypass screen _layout uses.
-  const [forceUpdate, setForceUpdate] = useState<{
-    minSupportedVersion?: string;
-    latestVersion?: string;
-  } | null>(null);
-  // M-14: a voice/shake trigger does not send at once — it arms a
-  // 10 s on-device cancel window. The ref holds the live timer and
-  // source for the AppState listener (which closes over first-render
-  // state); the state drives the countdown banner.
-  const [pendingTrigger, setPendingTrigger] = useState<{
-    source: 'voice' | 'shake';
-    secondsLeft: number;
-  } | null>(null);
-  const pendingTriggerRef = useRef<{ source: 'voice' | 'shake' } | null>(null);
-  const pendingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // M-14: backgrounded mid-window — the SOS is not sent while the
-  // app is backgrounded (no UI to cancel it there); it fires the
-  // moment the app returns to the foreground instead.
-  const pendingSendOnReturnRef = useRef(false);
-  const lastFetchTime = useRef<number>(0);
-  const locSubRef = useRef<Location.LocationSubscription | null>(null);
-  const batSubRef = useRef<{ remove: () => void } | null>(null);
-  const batStateSubRef = useRef<{ remove: () => void } | null>(null);
-
-  // --- SOS press feedback (animate-expo): a 0.97 scale in 100ms on
-  // press-in, back on release. No loops, no tilt, no pulse — the SOS
-  // button is a critical control and must sit still.
-  const sosScale = useSharedValue(1);
-  const sosStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: sosScale.value }],
-  }));
-
-  // --- Effects ---
-  useEffect(() => {
-    const setupSubscriptions = async () => {
-      try {
-        // Instant offline loading — parsed in its OWN try: this sits
-        // inside the one big setup try, and a corrupt cache value used
-        // to throw here and silently skip everything after it (battery,
-        // profile, and the location watch — no GPS fix, SOS blocked).
-        try {
-          const offlineCache = await AsyncStorage.getItem('safePlacesCache');
-          if (offlineCache) {
-            // Round 9: a stamped entry older than the 5-min TTL never
-            // seeds the home (the fetch below replaces it). A bare
-            // array is the pre-round-9 shape — accepted for instant
-            // load only, it carries no stamp to check.
-            const parsedCache = parseSafePlacesCache(offlineCache);
-            if (parsedCache) {
-              const places = Array.isArray(parsedCache) ? parsedCache : parsedCache.places;
-              const fresh =
-                Array.isArray(parsedCache) ||
-                Date.now() - parsedCache.ts < SAFE_PLACES_CACHE_TTL_MS;
-              if (places.length > 0 && fresh) updateCachedPlaces(places);
-            }
-          }
-        } catch {
-          /* cache is best-effort */
-        }
-
-        // (a) Seed coordinates from the last cached fix so the Live
-        // Location card never sits on 'Loading...' when GPS is slow —
-        // and SOS can still send with the last known position.
-        // The fix comes from SecureStore via readCachedFix (13.1):
-        // precise coordinates are PII and never sit in plaintext
-        // AsyncStorage. A pre-fix plaintext copy migrates on read.
-        try {
-          const cachedCoords = await readCachedFix();
-          if (cachedCoords) {
-            applyCoords({
-              latitude: cachedCoords.latitude,
-              longitude: cachedCoords.longitude,
-              speed: null,
-            });
-          }
-        } catch {
-          /* cache is best-effort */
-        }
-
-        // GPS first, before the battery/profile work below: the watch
-        // is the only way off 'Loading...' on web (no cross-reload
-        // fix cache there — SecureStore is memory-only on web), and
-        // it used to sit last behind unbounded Supabase awaits, so a
-        // stalled profile fetch left the card on 'Loading...' for the
-        // whole session. It manages its own errors, so it runs
-        // un-awaited (same as the foreground-restart call below).
-        void startLocationWatch();
-
-        // getBatteryLevelAsync returns -1 on devices/emulators where
-        // the battery API is unsupported — Math.round(-1 * 100) put
-        // "Battery: -100%" into SOS messages. Clamp unknowns to 0.
-        const level = await Battery.getBatteryLevelAsync();
-        batteryKnownRef.current = level >= 0;
-        setBatteryKnown(level >= 0);
-        setBatteryLevel(level >= 0 ? Math.round(level * 100) : 0);
-
-        batSubRef.current = Battery.addBatteryLevelListener(({ batteryLevel }) => {
-          batteryKnownRef.current = batteryLevel >= 0;
-          setBatteryKnown(batteryLevel >= 0);
-          setBatteryLevel(batteryLevel >= 0 ? Math.round(batteryLevel * 100) : 0);
-        });
-
-        // D11: charging state (gates battery alerts) + the persisted
-        // low-warning flag. A level already above the re-arm line
-        // clears a stale flag left by an earlier discharge cycle.
-        const toCharging = (s: Battery.BatteryState): boolean | null =>
-          s === Battery.BatteryState.CHARGING || s === Battery.BatteryState.FULL
-            ? true
-            : s === Battery.BatteryState.UNPLUGGED
-              ? false
-              : null;
-        const state = await Battery.getBatteryStateAsync();
-        setBatteryCharging(toCharging(state));
-        batStateSubRef.current = Battery.addBatteryStateListener(({ batteryState }) => {
-          setBatteryCharging(toCharging(batteryState));
-        });
-        try {
-          const lowSent = await AsyncStorage.getItem('batteryLowAlertSent');
-          lowBatterySentRef.current = lowSent === '1' && level >= 0 && Math.round(level * 100) <= BATTERY_REARM_LEVEL;
-          if (lowSent === '1' && lowBatterySentRef.current === false) {
-            await AsyncStorage.removeItem('batteryLowAlertSent');
-          }
-        } catch {
-          /* flag is best-effort */
-        }
-
-        // P5: render the cached profile instantly (stale-while-
-        // revalidate, same key as the profile tab); the network
-        // refresh below replaces it. A corrupt cache must not skip
-        // the rest of setup, so this parses in its own try.
-        try {
-          const cachedProfile = await AsyncStorage.getItem(PROFILE_CACHE_KEY);
-          if (cachedProfile) {
-            const parsedProfile = JSON.parse(cachedProfile);
-            if (parsedProfile && typeof parsedProfile.id === 'string') {
-              shownUserIdRef.current = parsedProfile.id;
-              setUserData(parsedProfile);
-            }
-          }
-        } catch {
-          /* cache is best-effort */
-        }
-
-        const { data: { user } } = await supabase.auth.getUser();
-        if (user) {
-          // P5: a cached row from another account (sign-out → sign-in
-          // as someone else) must never stand as this user's — drop
-          // it and fall through to the fresh load below.
-          if (shownUserIdRef.current && shownUserIdRef.current !== user.id) {
-            shownUserIdRef.current = null;
-            await AsyncStorage.removeItem(PROFILE_CACHE_KEY).catch(() => {});
-            setUserData(null);
-          }
-          // P5: ensure + select run together instead of one after the
-          // other. They race on first login (row not created yet), so
-          // an empty select re-runs once after ensure settles — the
-          // normal case saves a round trip, the new-user case still
-          // gets its row.
-          const selectProfile = () =>
-            supabase.from('profiles').select('*').eq('id', user.id).single();
-          const [, { data }] = await Promise.all([ensureProfile(user), selectProfile()]);
-          let row = data ?? null;
-          if (!row) {
-            // First login: the row did not exist when the select ran
-            // (ensure was still creating it) — one re-select now that
-            // ensure has settled.
-            const retry = await selectProfile();
-            row = retry.data ?? null;
-          }
-          if (row) {
-            setUserData(row);
-            shownUserIdRef.current = user.id;
-            await AsyncStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(row)).catch(() => {});
-          }
-        }
-
-      } catch (err) {
-        console.log('Setup error:', err);
-      }
-    };
-
-    setupSubscriptions();
-
-    // Deliver any SOS that was queued while the network was down —
-    // on launch and every time the app returns to the foreground.
-    flushPendingSOS();
-    flushPendingBatteryAlert();
-    // M-13: re-check the force-update gate on every foreground
-    // return, not just at launch — a stale build must not run all
-    // day because /version was unreachable at 8 am.
-    const stopForceUpdateWatcher = startForceUpdateWatcher(BACKEND_URL, (result: VersionCheckResult) => {
-      setForceUpdate({
-        minSupportedVersion: result.minSupportedVersion,
-        latestVersion: result.latestVersion,
-      });
-    });
-    const appStateSub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
-        // M-14: backgrounded mid-cancel-window — the armed SOS
-        // fires now that the user is back and can see the screen.
-        if (pendingSendOnReturnRef.current && pendingTriggerRef.current) {
-          const source = pendingTriggerRef.current.source;
-          pendingSendOnReturnRef.current = false;
-          pendingTriggerRef.current = null;
-          setPendingTrigger(null);
-          void sendSOSRef.current(source);
-        }
-        flushPendingSOS();
-        flushPendingBatteryAlert();
-        flushEvidenceQueueNow();
-        // O-11.1: the GPS watch was torn down on background — restart
-        // it now (no-op when it is already running).
-        if (!locSubRef.current) void startLocationWatch();
-      } else if (state === 'background' || state === 'inactive') {
-        // M-14: freeze the cancel window while backgrounded — the
-        // countdown cannot run where the user cannot see or cancel
-        // it. The SOS is deferred to the foreground (flag above),
-        // not dropped and not sent blind.
-        if (pendingTriggerRef.current) {
-          if (pendingTimerRef.current) clearInterval(pendingTimerRef.current);
-          pendingTimerRef.current = null;
-          pendingSendOnReturnRef.current = true;
-        }
-        // O-11.1: tear the GPS watch DOWN on background — the old
-        // code only gated its output while the watch kept running
-        // (and the OS kept the GPS radio hot).
-        locSubRef.current?.remove();
-        locSubRef.current = null;
-      }
-    });
-    // D5 net-state awareness: flush the moment connectivity returns,
-    // instead of only on foreground — and never attempt a flush while
-    // offline (flushPendingSOS itself still backoff-gates each try).
-    // The listener also fires once immediately with the current state.
-    const netInfoSub = NetInfo.addEventListener((state) => {
-      if (state.isConnected && state.isInternetReachable !== false) {
-        flushPendingSOS();
-        flushPendingBatteryAlert();
-        flushEvidenceQueueNow();
-      }
-    });
-    // Seed the queued pill from storage: a queued SOS must stay
-    // visible across restarts until it is delivered or expires.
-    secureGetItem('pendingSOS')
-      .then((raw) => setQueuedSOS(!!raw))
-      .catch(() => {});
-
-    // D16: restore an in-progress journey across restarts. The
-    // server is the source of truth: a journey the server reports
-    // finished (or unknown) clears the stored id instead of showing
-    // a trip that is over.
-    secureGetItem(JOURNEY_STORAGE_KEY)
-      .then(async (raw) => {
-        try {
-          const stored = raw ? JSON.parse(raw) : null;
-          if (!stored || typeof stored.id !== 'string') return;
-          const live = await fetchJourney(BACKEND_URL, stored.id);
-          if (live && live.state === 'active') {
-            setJourney(live);
-            setJourneyViewUrl(typeof stored.viewUrl === 'string' ? stored.viewUrl : null);
-          } else {
-            await secureRemoveItem(JOURNEY_STORAGE_KEY).catch(() => {});
-          }
-        } catch {
-          /* restore is best-effort */
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      locSubRef.current?.remove();
-      batSubRef.current?.remove();
-      batStateSubRef.current?.remove();
-      appStateSub.remove();
-      netInfoSub();
-      stopForceUpdateWatcher();
-      if (pendingTimerRef.current) clearInterval(pendingTimerRef.current);
-      pendingTimerRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Ref mirrors for battery-alert checks and queue flushes (see the
-  // D11 refs above): kept current by this effect, read by callbacks
-  // that would otherwise close over stale state.
-  useEffect(() => {
-    batteryLevelRef.current = batteryLevel;
-    batteryChargingRef.current = batteryCharging;
-    statusRef.current = status;
-    activeAlertIdRef.current = activeAlertId;
-    latRef.current = lat;
-    lngRef.current = lng;
-    journeyRef.current = journey;
-  }, [batteryLevel, batteryCharging, status, activeAlertId, lat, lng, journey]);
-
-  const applyCoords = (coords: { latitude: number; longitude: number; speed?: number | null }) => {
-    const currentLat = coords.latitude.toFixed(6);
-    const currentLng = coords.longitude.toFixed(6);
-    setLat(currentLat);
-    setLng(currentLng);
-    setIsMoving(coords.speed != null && coords.speed > 0.5);
-    // Persist every fix so the next cold start can seed instantly.
-    void cacheFix({
-      latitude: coords.latitude,
-      longitude: coords.longitude,
-      timestamp: Date.now(),
-    });
-    fetchSafePlacesCache(currentLat, currentLng);
-  };
-
-  const updateLocationData = (location: Location.LocationObject) => {
-    // (11.1) Defence-in-depth: the watch is torn down on background
-    // (AppState listener above), so a fix arriving here while
-    // backgrounded should be impossible — drop it rather than
-    // caching or posting it if one ever slips through.
-    if (AppState.currentState !== 'active') return;
-    applyCoords(location.coords);
-  };
-
-  /**
-   * Location strategy: permission → cached fix first (instant) with
-   * a fresh fix refining in the background → live watch. The watch
-   * starts even if the first fixes fail, so a late GPS lock still
-   * lands. Failures are logged (never fatal) and permission problems
-   * surface via `locationError` in the Live Location card.
-   */
-  const startLocationWatch = async () => {
-    // The permission request is the one await in the home mount chain
-    // with no timeout of its own: on web it bottoms out in
-    // navigator.geolocation.getCurrentPosition with no timeout, which
-    // never calls back when the browser's location service is
-    // unavailable — the watch below then never starts and the card
-    // sits on 'Loading...' forever. Race it against 10 s and start
-    // the watch anyway: the watch prompts for permission itself on
-    // web, and rejects without permission on native (caught below).
-    // A rejection (no permissions API in the browser) is the same
-    // unknown state, not a denial — only a definitive non-granted
-    // answer returns early with the guidance message.
-    const pendingPermission = Location.requestForegroundPermissionsAsync().catch(() => null);
-    const permission = await Promise.race([
-      pendingPermission,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 10000)),
-    ]);
-    if (permission && permission.status !== 'granted') {
-      setLocationError(
-        permission.canAskAgain
-          ? 'Location permission is off. SafeLife needs your location for SOS alerts and nearby safe places.'
-          : 'Location permission is permanently off. Enable it for SafeLife in Settings to use SOS.'
-      );
-      return;
-    }
-    // Timed out, not denied: the answer may still land later (slow
-    // answer on the system dialog) — start the watch then, if the
-    // attempt below already failed for want of permission.
-    if (!permission) {
-      void pendingPermission.then((late) => {
-        if (late && late.status === 'granted' && !locSubRef.current) void startLocationWatch();
-      });
-    }
-    setLocationError(null);
-
-    // (b) Cached last-known fix — instant — with a fresh fix refining
-    // it in the background (utils/location.ts). The refine's fresh fix
-    // used to only land in the cache: with no cached fix the card sat
-    // on 'Loading...' until the watch's first fix, minutes on web.
-    // Hand it to the screen when it lands instead.
-    const cached = await getFastFix((fresh) => {
-      applyCoords({ latitude: fresh.latitude, longitude: fresh.longitude, speed: null });
-    });
-    if (cached) {
-      applyCoords({ latitude: cached.latitude, longitude: cached.longitude, speed: null });
-    }
-
-    // (c) Live watch — starts regardless of whether a fix landed yet.
-    try {
-      locSubRef.current?.remove();
-      locSubRef.current = await Location.watchPositionAsync(
-        { accuracy: Location.Accuracy.Balanced, timeInterval: 10000, distanceInterval: 50 },
-        (loc) => updateLocationData(loc)
-      );
-    } catch (err) {
-      console.log('Watch position failed:', err);
-    }
-  };
-
-  const handleEnableLocation = async () => {
-    const { status, canAskAgain } = await Location.getForegroundPermissionsAsync();
-    if (status !== 'granted' && !canAskAgain) {
-      // Permanently denied — the in-app prompt can't be shown again.
-      Linking.openSettings();
-      return;
-    }
-    await startLocationWatch();
-  };
-
-  // Round 9 (defect 3): predict-first. One GET returns up to 20
-  // Google places already annotated with distanceKm/walkMinutes from
-  // this exact fix. A non-OK status (429 budget-exhausted included),
-  // an empty list, or a transport failure returns null — the caller
-  // falls through to the Overpass chain, never an error screen.
-  const fetchPredictPlaces = async (lat: string, lng: string): Promise<any[] | null> => {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000);
-      const response = await fetch(`${BACKEND_URL}/safe-places/predict?lat=${lat}&lng=${lng}`, {
-        headers: await getAuthHeaders(),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      if (!response.ok) return null;
-      const data = await response.json().catch(() => null);
-      if (!data || !Array.isArray(data.places) || data.places.length === 0) return null;
-      return data.places
-        .filter((p: any) => p && Number.isFinite(p.lat) && Number.isFinite(p.lng))
-        .map((p: any) => {
-          // Predict categories are police/hospital/other only (fire
-          // stations and pharmacies ride as 'other'); the home shape
-          // keeps the same fields the Overpass path already sets, so
-          // rankSafePlaces, the police rows, hub list and JourneyCard
-          // chips keep working unchanged. Google returns no phone —
-          // police rows dial 100 via sanitizePhone, never a guessed
-          // number.
-          const category = p.category === 'police' ? 'police' : p.category === 'hospital' ? 'hospital' : 'other';
-          return withSafety({
-            id: typeof p.id === 'string' ? p.id : `${p.lat},${p.lng}`,
-            lat: p.lat,
-            lng: p.lng,
-            name:
-              typeof p.name === 'string' && p.name.trim()
-                ? p.name
-                : category === 'police'
-                  ? 'Police Station'
-                  : category === 'hospital'
-                    ? 'Hospital'
-                    : 'Safe place',
-            phone: undefined,
-            category,
-            type: typeof p.type === 'string' ? p.type : undefined,
-            distanceKm:
-              typeof p.distanceKm === 'number' && Number.isFinite(p.distanceKm) ? p.distanceKm : null,
-            walkMinutes: typeof p.walkMinutes === 'number' ? p.walkMinutes : null,
-            openNow: typeof p.openNow === 'boolean' ? p.openNow : null,
-            source: 'google-places',
-          });
-        });
-    } catch {
-      return null;
-    }
-  };
-
-  // One landing spot for a successful places fetch (either source):
-  // state + stamped cache + the "Nearest:" station name. An empty
-  // list never overwrites the cache — a failed lookup must not evict
-  // good pins. `restamp` is false only when reusing a fresh stamped
-  // entry: re-stamping on reuse would slide the TTL forward forever
-  // and the cache would never age.
-  const commitSafePlaces = (places: any[], lat: string, lng: string, restamp = true) => {
-    // Round 10: a reused cache carries distances measured from the
-    // original fetch fix — re-annotate from the current settled fix
-    // (haversine, 0.01 km) so the numbers never drift between loads.
-    // Fresh fetches keep the backend's own annotation untouched.
-    const settled = restamp
-      ? places
-      : places.map((p: any) => {
-          if (!Number.isFinite(p?.lat) || !Number.isFinite(p?.lng)) return p;
-          const km = Math.round((calculateDistance(parseFloat(lat), parseFloat(lng), p.lat, p.lng) / 1000) * 100) / 100;
-          return { ...p, distanceKm: km, walkMinutes: Math.max(1, Math.round((km * 1000) / 80)) };
-        });
-    updateCachedPlaces(settled);
-    setSafePlacesState(places.length > 0 ? 'ready' : 'empty');
-    if (places.length > 0 && restamp) {
-      AsyncStorage.setItem(
-        'safePlacesCache',
-        JSON.stringify({ lat: parseFloat(lat), lng: parseFloat(lng), ts: Date.now(), places }),
-      ).catch(() => {});
-    }
-    const rankedAll = rankSafePlaces(settled, parseFloat(lat), parseFloat(lng));
-    const namedPolice = rankedAll.filter((p) => p.category === 'police' && isNamedPlace(p));
-    if (namedPolice.length > 0) {
-      setNearestStation(namedPolice[0].name || 'Police Station Nearby');
-    } else if (rankedAll.length > 0 && isNamedPlace(rankedAll[0])) {
-      setNearestStation(rankedAll[0].name || 'Safe Zone Nearby');
-    } else if (rankedAll.length > 0) {
-      setNearestStation('Police Station Nearby');
-    } else {
-      setNearestStation('No station found nearby');
-    }
-  };
-
-  const fetchSafePlacesCache = async (lat: string, lng: string, force = false) => {
-    const now = Date.now();
-
-    // Prevent API spam bans: 30s cooldown, 3min refresh when data exists.
-    // `force` (the Retry button) bypasses the cooldown on user demand.
-    if (!force && now - lastFetchTime.current < 30000) return;
-    if (!force && now - lastFetchTime.current < 180000 && cachedPlacesRef.current.length > 0) return;
-
-    lastFetchTime.current = now;
-    setSafePlacesState('loading');
-
-    // Quota guard: a fresh stamped entry for this fix is reused — no
-    // network, no predict spend. `force` (Retry) still re-buys on
-    // user demand.
-    if (!force) {
-      try {
-        const cached = parseSafePlacesCache(await AsyncStorage.getItem('safePlacesCache'));
-        if (
-          cached &&
-          !Array.isArray(cached) &&
-          cacheEntryIsFreshFor(cached, lat, lng) &&
-          cached.places.length > 0
-        ) {
-          commitSafePlaces(cached.places, lat, lng, false);
-          return;
-        }
-      } catch {
-        /* fall through to the network */
-      }
-    }
-
-    // Predict-first: Google is the single source of truth for every
-    // home surface. Police rows come from this list filtered
-    // category==='police' — never from a separate OSM query.
-    try {
-      const predicted = await fetchPredictPlaces(lat, lng);
-      if (predicted && predicted.length > 0) {
-        commitSafePlaces(predicted, lat, lng);
-        return;
-      }
-    } catch {
-      /* predict down — fall through to the Overpass chain */
-    }
-
-    try {
-      const query = `[out:json];(nwr["amenity"="police"](around:20000,${lat},${lng});nwr["amenity"~"hospital|clinic|mall|cafe|bank|pharmacy|university|college"](around:10000,${lat},${lng});nwr["tourism"~"hostel|hotel"](around:10000,${lat},${lng});nwr["shop"~"mall|supermarket|department_store"](around:10000,${lat},${lng}););out center;`;
-      // First try our own backend's /safe-places proxy: it runs the
-      // Overpass query server-side (fast region, cached, bounded
-      // timeouts) and returns the same JSON shape — a phone on flaky
-      // data gets one small fast response instead of wrestling
-      // Overpass directly. The direct endpoints stay as fallback.
-      const urls = [
-        `${BACKEND_URL}/safe-places?lat=${lat}&lng=${lng}`,
-        `https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`,
-        `https://overpass.kumi.systems/api/interpreter?data=${encodeURIComponent(query)}`,
-      ];
-      let data: any = null;
-      let lastErr: any = null;
-      for (const url of urls) {
-        try {
-          const controller = new AbortController();
-          const t = setTimeout(() => controller.abort(), 25000);
-          const response = await fetch(url, {
-            // The backend proxy gets the JWT; the public Overpass
-            // fallbacks get no header (they are not our backend).
-            headers: url.startsWith(BACKEND_URL) ? await getAuthHeaders() : {},
-            signal: controller.signal,
-          });
-          clearTimeout(t);
-          if (!response.ok) throw new Error(`Places HTTP ${response.status}`);
-          data = await response.json();
-          break;
-        } catch (e) {
-          lastErr = e;
-        }
-      }
-      if (!data) throw lastErr || new Error('Places unreachable');
-
-      if (data.elements && data.elements.length > 0) {
-        const parsedPlaces = data.elements.map((el: any) => {
-          let category = 'other';
-          const amenity = el.tags?.amenity || '';
-          const tourism = el.tags?.tourism || '';
-          const shop = el.tags?.shop || '';
-          const name = (el.tags?.name || '').toLowerCase();
-
-          if (amenity.includes('police')) category = 'police';
-          else if (amenity.includes('university') || amenity.includes('college') || name.includes('gla university')) category = 'university';
-          else if (amenity.includes('hospital') || amenity.includes('clinic')) category = 'hospital';
-          else if (tourism.includes('hostel') || tourism.includes('hotel') || name.includes('hostel')) category = 'hostel';
-          else if (amenity.includes('mall') || amenity.includes('cafe') || amenity.includes('bank') || amenity.includes('pharmacy') || shop !== '') category = 'crowd';
-
-          const pLat = el.lat || el.center?.lat;
-          const pLng = el.lon || el.center?.lon;
-          // D15: the backend annotates distanceKm/openNow/safety; the
-          // direct-Overpass fallback has none of them, so distance is
-          // computed here and openNow stays unknown (never guessed).
-          const distanceKm =
-            typeof el.distanceKm === 'number' && Number.isFinite(el.distanceKm)
-              ? el.distanceKm
-              : Math.round((calculateDistance(parseFloat(lat), parseFloat(lng), pLat, pLng) / 1000) * 100) / 100;
-          const openNow = typeof el.openNow === 'boolean' ? el.openNow : null;
-          return withSafety({
-            id: el.id,
-            lat: pLat,
-            lng: pLng,
-            name: el.tags?.name || category.toUpperCase(),
-            // (M3) OSM phone is crowd-edited text — allowlisted here,
-            // never passed raw to tel:.
-            phone: sanitizePhone(el.tags?.phone || el.tags?.['contact:phone']),
-            category,
-            distanceKm,
-            openNow,
-            // Round 9: provenance — renderers tell a predict
-            // straight-line distance from an Overpass one by the
-            // source, and the police-row guard trusts only named
-            // places or Google-verified ones.
-            source: 'overpass',
-            safety: isValidSafety(el.safety) ? el.safety : undefined,
-          });
-        }).filter((p: any) => p.lat && p.lng);
-
-        // One landing spot for both sources (see commitSafePlaces):
-        // state + stamped cache + the "Nearest:" station name.
-        commitSafePlaces(parsedPlaces, lat, lng);
-      } else {
-        setSafePlacesState('empty');
-        setNearestStation('No station found nearby');
-      }
-    } catch (err) {
-      setSafePlacesState('error');
-      setNearestStation('Station data unavailable');
-    }
-  };
-
-  // One SOS POST with a hard timeout. Returns the full server answer,
-  // not just a boolean — D5 needs the alertId and delivery receipts
-  // for the status UI, and the reached/success split for the queue:
-  // a 502 still carries alertId + receipts (the server owns that
-  // alert and its retry), while a transport failure carries nothing
-  // (the alert never left the phone). Success is still only ever
-  // claimed on the backend's own success flag — never on a blind 200.
-  // (H2) `reached` means the server OWNS this alert: a success flag,
-  // an alert id, or a queued retry. A JSON error reply with none of
-  // those (400/401/429/503) is NOT reached — the alert stays queued
-  // and is re-sent later instead of being silently dropped.
-  const postAlertOnce = async (payload: Record<string, unknown>): Promise<AlertPostResult> => {
-    const notReached: AlertPostResult = { reached: false, success: false, alertId: null, delivery: null, retry: null };
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30000);
-    try {
-      const response = await fetch(`${BACKEND_URL}/alert`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          // JWT auth: the signed-in user's Supabase access token.
-          ...(await getAuthHeaders()),
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      const data = await response.json().catch(() => null);
-      if (!data) return notReached;
-      const alertId = typeof data.alertId === 'string' ? data.alertId : null;
-      const retry = data.retry && typeof data.retry === 'object' ? data.retry : null;
-      if (!data.success && !alertId && retry?.queued !== true) return notReached;
-      return {
-        reached: true,
-        success: !!data.success,
-        alertId,
-        delivery: Array.isArray(data.delivery) ? data.delivery : null,
-        retry,
-      };
-    } catch {
-      return notReached;
-    } finally {
-      clearTimeout(timeout);
-    }
-  };
-
-  // An SOS must be stubborn: one failed attempt on a flaky mobile link
-  // used to be the end of it (the old code gave up after a single try
-  // and showed a grey system dialog). Three attempts with backoff —
-  // then the caller decides (queue vs server-owned) from the result.
-  // Returns the first success, else the last attempt's result, so a
-  // reached-but-failed alert is never mistaken for a transport failure.
-  const postAlertWithRetry = async (payload: Record<string, unknown>): Promise<AlertPostResult> => {
-    const delays = [0, 2500, 7000];
-    let last: AlertPostResult = { reached: false, success: false, alertId: null, delivery: null, retry: null };
-    for (let i = 0; i < delays.length; i++) {
-      const delay = delays[i];
-      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-      // P5: show the ladder's progress — the user sees the attempt
-      // count instead of a silent spinner for up to ~37 s.
-      setSosAttempt({ attempt: i + 1, total: delays.length });
-      last = await postAlertOnce(payload);
-      if (last.success) {
-        setSosAttempt(null);
-        return last;
-      }
-    }
-    setSosAttempt(null);
-    return last;
-  };
-
-  // Emergency contacts cached locally at save time in the Contacts
-  // tab — the same list rides every SOS and every battery alert.
-  const readEmergencyContacts = async (): Promise<{ name: string; phone: string }[]> => {
-    try {
-      // Secure storage now (2.6/13.1): the Contacts tab writes the
-      // same key via secureSetItem; a pre-move plaintext copy is
-      // migrated once by secureGetItem.
-      const rawContacts = await secureGetItem('emergencyContacts');
-      if (!rawContacts) return [];
-      const parsed = JSON.parse(rawContacts);
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((c) => c && typeof c.phone === 'string' && c.phone.trim() !== '')
-        .slice(0, 10)
-        .map((c) => ({ name: typeof c.name === 'string' ? c.name : '', phone: c.phone }));
-    } catch {
-      /* contacts are an optional part of the payload */
-      return [];
-    }
-  };
-
-  // One battery-alert POST with a hard timeout, mirroring
-  // postAlertOnce. Reached means the server answered (even with a
-  // 502 — the fan-out was attempted); only a transport failure
-  // means the alert never left the phone.
-  const postBatteryAlertOnce = async (
-    payload: Record<string, unknown>
-  ): Promise<{ reached: boolean; success: boolean }> => {
-    const notReached = { reached: false, success: false };
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30000);
-    try {
-      const response = await fetch(`${BACKEND_URL}/battery-alert`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(await getAuthHeaders()),
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      const data = await response.json().catch(() => null);
-      if (!data) return notReached;
-      return { reached: true, success: !!data.success };
-    } catch {
-      return notReached;
-    } finally {
-      clearTimeout(timeout);
-    }
-  };
-
-  // D11: send one battery alert (low warning or final burst). A
-  // failure queues it as pendingBatteryAlert — unlike an SOS, a
-  // battery alert has no server-side retry, so the phone must
-  // re-attempt it when connectivity returns (flushPendingBatteryAlert
-  // re-checks freshness first; a stale warning is dropped, never sent).
-  const sendBatteryAlert = async (kind: 'low' | 'final'): Promise<void> => {
-    if (batteryAlertInFlightRef.current) return;
-    if (lat === 'Loading...' || lng === 'Loading...' || isNaN(parseFloat(lat)) || isNaN(parseFloat(lng))) return;
-    batteryAlertInFlightRef.current = true;
-    try {
-      const contacts = await readEmergencyContacts();
-      const payload = {
-        kind,
-        lat,
-        lng,
-        name: userData ? `${userData.first_name} ${userData.last_name}` : 'Unknown User',
-        phone: userData ? userData.phone : 'Not Provided',
-        battery: batteryLevel,
-        contacts,
-        ...(kind === 'final' && activeAlertId ? { alertId: activeAlertId } : {}),
-      };
-      const result = await postBatteryAlertOnce(payload);
-      if (result.success) {
-        await secureRemoveItem('pendingBatteryAlert').catch(() => {});
-        if (kind === 'low') {
-          lowBatterySentRef.current = true;
-          await AsyncStorage.setItem('batteryLowAlertSent', '1').catch(() => {});
-          showBanner('success', 'Low-battery alert sent to your emergency contacts with your last location.');
-        } else {
-          finalBurstSentRef.current = activeAlertId;
-          setBatteryFinalStatus('sent');
-        }
-      } else {
-        // Queued in SecureStore, never plaintext AsyncStorage (13.1).
-        // Only the SHRUNK copy is queued (F-M1): buildQueuedBatteryAlertPayload
-        // truncates every string to the caps the server applies on receipt,
-        // so a 10-contact worst case serializes well under SecureStore's
-        // 2048-byte Android cap. secureSetItem still swallows a refused
-        // write (unchanged residual) — the shrink makes the drop
-        // practically unreachable for realistic contact lists.
-        await secureSetItem(
-          'pendingBatteryAlert',
-          JSON.stringify({ payload: buildQueuedBatteryAlertPayload(payload), queuedAt: Date.now(), nextRetryAt: Date.now() })
+ify({ payload: buildQueuedBatteryAlertPayload(payload), queuedAt: Date.now(), nextRetryAt: Date.now() })
         ).catch(() => {});
         if (kind === 'low') {
           showBanner('error', 'Low-battery alert could not be delivered — it is queued and will retry when the network returns.');
@@ -2285,15 +1094,41 @@ export default function TacticalDashboard() {
             <Text style={styles.brandTitle}>SafeLife</Text>
           </View>
           <StatusPill
-            label={status === 'SAFE' ? 'Safe' : 'Alert active'}
+            label={status === 'SAFE' ? 'No active alert' : 'Alert active'}
             color={status === 'SAFE' ? Theme.colors.success : Theme.colors.error}
             pulse={status !== 'SAFE'}
           />
         </View>
 
+        <View style={styles.intro}>
+          <Text style={styles.eyebrow}>PERSONAL SAFETY</Text>
+          <Text style={styles.introTitle}>Emergency tools, in one place.</Text>
+          <Text style={styles.introSub}>
+            Check your location, reach your circle, or find nearby safe places.
+          </Text>
+        </View>
+
         {/* Guardian badge */}
         <View style={styles.badgeRow}>
-          <StatusPill label="Guardian active" color={Theme.colors.success} pulse />
+          <StatusPill
+            label={
+              !guardian
+                ? 'No guardian linked'
+                : guardian.state !== 'verified'
+                  ? 'Verification pending'
+                  : guardian.available
+                    ? 'Guardian available'
+                    : 'Guardian unavailable'
+            }
+            color={
+              guardian?.state === 'verified' && guardian.available
+                ? Theme.colors.success
+                : guardian?.state === 'pending'
+                  ? Theme.colors.warning
+                  : Theme.colors.onSurfaceVariant
+            }
+            pulse={guardian?.state === 'verified' && guardian.available}
+          />
         </View>
 
         {/* SOS feedback banner — styled, in-app, honest. Replaces the
@@ -2393,7 +1228,7 @@ export default function TacticalDashboard() {
               <Text style={styles.sosButtonText}>SOS</Text>
             </TouchableOpacity>
           </Reanimated.View>
-          <Text style={styles.sosButtonSub}>Tap for SOS</Text>
+          <Text style={styles.sosButtonSub}>Tap to review an emergency alert before sending</Text>
           {/* P5: retry-ladder progress — shown while an SOS send is
               working through its attempts. */}
           {sosAttempt && (
@@ -2496,7 +1331,14 @@ export default function TacticalDashboard() {
             },
             { icon: 'navigate', label: 'Rescue', action: handleNavigateNearest },
           ].map((item, idx) => (
-            <TouchableOpacity key={idx} style={styles.actionItem} onPress={item.action} activeOpacity={0.7}>
+            <TouchableOpacity
+              key={idx}
+              style={styles.actionItem}
+              onPress={item.action}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel={item.label}
+            >
               <View style={styles.actionIconBox}>
                 <Ionicons name={item.icon as any} size={22} color={Theme.colors.onSurface} />
               </View>
@@ -2684,49 +1526,55 @@ export default function TacticalDashboard() {
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: Theme.colors.surface },
+  root: { flex: 1, backgroundColor: '#08111F' },
   // Bottom breathing room only — the tab layout's sceneStyle already
   // ends this scroll view at the bar's top edge (104 px), so no
   // clearance padding is needed here.
-  scrollContent: { paddingHorizontal: 20, paddingTop: 60, paddingBottom: 20 },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 },
+  scrollContent: { paddingHorizontal: 20, paddingTop: 34, paddingBottom: 24 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 },
   headerTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  brandTitle: { ...Theme.type.title2, fontSize: 23, color: Theme.colors.onSurface },
-  badgeRow: { alignItems: 'center', marginBottom: 8 },
-  sosWrap: { height: 300, alignItems: 'center', justifyContent: 'center', gap: 14, marginBottom: 20 },
+  brandTitle: { ...Theme.type.title2, fontSize: 24, color: '#F7FAFF' },
+  intro: { marginBottom: 14, gap: 5 },
+  eyebrow: { ...Theme.type.caption2, fontWeight: '700', letterSpacing: 1.6, color: '#78DCE8' },
+  introTitle: { ...Theme.type.title2, fontSize: 24, lineHeight: 30, color: '#F7FAFF' },
+  introSub: { ...Theme.type.footnote, color: '#A6B5C8', lineHeight: 19, maxWidth: 340 },
+  badgeRow: { alignItems: 'flex-start', marginBottom: 4 },
+  sosWrap: { height: 264, alignItems: 'center', justifyContent: 'center', gap: 10, marginBottom: 16 },
   sosRing: {
     position: 'absolute',
-    width: 252,
-    height: 252,
-    borderRadius: 126,
+    width: 224,
+    height: 224,
+    borderRadius: 112,
     borderWidth: 1,
-    borderColor: Theme.colors.error + '33',
+    borderColor: 'rgba(255, 92, 105, 0.32)',
   },
   sosCircle: {
-    width: 220,
-    height: 220,
-    borderRadius: 110,
-    backgroundColor: Theme.colors.errorFill,
+    width: 192,
+    height: 192,
+    borderRadius: 96,
+    backgroundColor: '#D92F45',
+    borderWidth: 6,
+    borderColor: 'rgba(255,255,255,0.12)',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  sosTouch: { flex: 1, width: '100%', alignItems: 'center', justifyContent: 'center', borderRadius: 110 },
-  sosButtonText: { fontSize: 44, fontWeight: '800', color: '#FFFFFF' },
-  sosButtonSub: { ...Theme.type.footnote, color: Theme.colors.onSurfaceVariant },
+  sosTouch: { flex: 1, width: '100%', alignItems: 'center', justifyContent: 'center', borderRadius: 96 },
+  sosButtonText: { fontSize: 42, fontWeight: '800', color: '#FFFFFF', letterSpacing: 1.2 },
+  sosButtonSub: { ...Theme.type.caption1, color: '#A6B5C8', textAlign: 'center', paddingHorizontal: 12 },
   voiceStatusText: { ...Theme.type.footnote, color: Theme.colors.onSurfaceVariant, marginTop: 2 },
-  locationCard: { padding: 18, marginBottom: 18 },
-  cardHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 16, gap: 12 },
+  locationCard: { padding: 16, marginBottom: 18, backgroundColor: '#101C2D', borderColor: 'rgba(255,255,255,0.08)' },
+  cardHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 14, gap: 12 },
   cardTitleBox: { flex: 1 },
   cardTitle: { ...Theme.type.headline, fontSize: 17, color: Theme.colors.onSurface },
   cardSubTitle: { ...Theme.type.body, fontSize: 12, color: Theme.colors.onSurfaceVariant, marginTop: 2 },
   coordsRow: { flexDirection: 'row', gap: 10 },
   coordBox: {
     flex: 1,
-    backgroundColor: Theme.colors.surfaceContainerLow,
-    padding: 12,
-    borderRadius: 14,
+    backgroundColor: '#0B1524',
+    padding: 10,
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: Theme.colors.outlineVariant,
+    borderColor: 'rgba(255,255,255,0.07)',
   },
   coordLabel: { ...Theme.type.caption2, fontWeight: '600', color: Theme.colors.onSurfaceVariant, marginBottom: 5 },
   coordValue: { ...Theme.type.headline, fontSize: 13, color: Theme.colors.onSurface },
@@ -2754,10 +1602,10 @@ const styles = StyleSheet.create({
   actionsGrid: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 22, paddingHorizontal: 4 },
   actionItem: { alignItems: 'center', gap: 8 },
   actionIconBox: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    backgroundColor: Theme.colors.systemFill,
+    width: 52,
+    height: 52,
+    borderRadius: 17,
+    backgroundColor: '#152238',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -2787,3 +1635,4 @@ const styles = StyleSheet.create({
   sosBannerActions: { flexDirection: 'row', gap: 18, marginTop: 10 },
   sosBannerAction: { ...Theme.type.caption1, fontSize: 12, color: Theme.colors.primaryText, fontWeight: 'bold' },
 });
+

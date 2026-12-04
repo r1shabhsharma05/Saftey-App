@@ -98,7 +98,7 @@
         // only 'google-places' is trusted; anything else is unverified).
         var fixAge = parseInt(q.get('fixAgeMs'), 10);
         var ps = q.get('placesSource');
-        return { lat: lat, lng: lng, places: places, source: 'params', fixAgeMs: (isFinite(fixAge) && fixAge >= 0) ? fixAge : -1, placesSource: ps === 'google-places' ? 'google-places' : null };
+        return { lat: lat, lng: lng, places: places, source: 'params', fixAgeMs: (isFinite(fixAge) && fixAge >= 0) ? fixAge : -1, placesSource: ps === 'google-places' || ps === 'overpass' ? ps : null };
       }
     } catch (e) { /* fall through */ }
     return { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng, places: null, source: 'default' };
@@ -229,6 +229,7 @@
 
     var input = readInput();
     var userLat = input.lat, userLng = input.lng;
+    var hasUserLocation = input.source !== 'default';
     var fixAgeMs = input.fixAgeMs || -1; // P1: -1 = no stamp (fresh or default centre)
 
     // The sandboxed iframe (the app's MAP tab) has an opaque origin,
@@ -249,6 +250,12 @@
     // vector labels go with it — Esri raster carries its own labels;
     // accept them, no new label layer. vector-style.json is deleted.
     var embedded = window.self !== window.top;
+    var nativeHost = !!(window.ReactNativeWebView && window.ReactNativeWebView.postMessage);
+    function sendToHost(message) {
+      var encoded = JSON.stringify(message);
+      if (embedded) window.parent.postMessage(encoded, '*');
+      else if (nativeHost) window.ReactNativeWebView.postMessage(encoded);
+    }
     // Esri raster basemap — keyless, dark theme, real tiles verified
     // to z16 only: z17+ returns the service's identical 2,521-byte
     // "Map data not yet available" placeholder tile (verified 4 Dec
@@ -342,12 +349,14 @@
 
     function buildStaticLayers() {
       var layers = [];
-      layers.push(new deck.ScatterplotLayer({
-        id: 'user', data: [{ position: [userLng, userLat] }],
-        getPosition: function (d) { return d.position; },
-        getRadius: 14, getFillColor: [34, 211, 238], getLineColor: [255, 255, 255],
-        lineWidthMinPixels: 2, radiusUnits: 'meters', pickable: false
-      }));
+      if (hasUserLocation) {
+        layers.push(new deck.ScatterplotLayer({
+          id: 'user', data: [{ position: [userLng, userLat] }],
+          getPosition: function (d) { return d.position; },
+          getRadius: 14, getFillColor: [34, 211, 238], getLineColor: [255, 255, 255],
+          lineWidthMinPixels: 2, radiusUnits: 'meters', pickable: false
+        }));
+      }
       // Safe places as 3D columns
       layers.push(new deck.ColumnLayer({
         id: 'places', data: state.places,
@@ -399,12 +408,13 @@
     function renderLayers() {
       if (staticDirty || !staticLayers) { staticLayers = buildStaticLayers(); staticDirty = false; }
       // Pulsing halo — the only layer that moves every tick.
-      var layers = [new deck.ScatterplotLayer({
+      var layers = hasUserLocation ? [new deck.ScatterplotLayer({
         id: 'user-pulse', data: [{ position: [userLng, userLat] }],
         getPosition: function (d) { return d.position; },
         getRadius: 30 + state.pulse * 55, getFillColor: [34, 211, 238, 60],
         radiusUnits: 'meters', pickable: false
-      })].concat(staticLayers);
+      })] : [];
+      layers = layers.concat(staticLayers);
       overlay.setProps({ layers: layers });
     }
 
@@ -579,7 +589,7 @@
     // Pulse animation for the user dot — a 100 ms tick is plenty for a
     // 2 s pulse, and it no longer rebuilds every layer 60×/s.
     setInterval(function () {
-      if (document.hidden) return; // P7: no 10 Hz redraws while the tab is hidden
+      if (document.hidden || !hasUserLocation) return;
       state.pulse = (Date.now() % 2000) / 2000;
       renderLayers();
     }, 100);
@@ -687,6 +697,10 @@
       if (!e.origin || e.origin !== expectedOrigin) return;
       try {
         var d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+        if (d && d.type === 'places-request') {
+          sendToHost({ type: 'places-request', lat: userLat, lng: userLng });
+          return;
+        }
         // Round 8 (E2): parent-fetched route geometry. The parent
         // fetches backend /route with the app origin and posts the
         // coordinates back; validate shape like any untrusted input.
@@ -743,8 +757,11 @@
           // really moved (>500 m), or for an explicit locate tap
           // (d.locate) — a small refine just moves the dot and the
           // pins, and the camera stays where it is.
-          var movedM = haversine(userLat, userLng, Number(d.lat), Number(d.lng));
+          var movedM = hasUserLocation
+            ? haversine(userLat, userLng, Number(d.lat), Number(d.lng))
+            : Infinity;
           userLat = Number(d.lat); userLng = Number(d.lng);
+          hasUserLocation = true;
           if (movedM > 500 || d.locate === true) {
             map.flyTo({ center: [userLng, userLat], zoom: map.getZoom() });
             fittedView = false; // applyPlaces re-fits user + places for the new centre
@@ -755,7 +772,7 @@
             if (gen !== null) placesGen = gen; else placesGen += 1;
             placesToken++; // drop any in-flight loadPlacesFor for the old centre
             pendingRoute = null; // drop any pending route request for the old centre
-            placesSource = d.source === 'google-places' ? 'google-places' : 'unverified'; cachedAgeMs = null;
+            placesSource = d.source === 'google-places' || d.source === 'overpass' ? d.source : 'unverified'; cachedAgeMs = null;
             var routed = applyPlaces(places);
             // Round 9: a refined fix that moves the dot must move the
             // pins AND the route — re-route to the (possibly new)
@@ -835,13 +852,13 @@
       // with the generic line. The parent answers with a full places
       // payload (same shape as a re-seed, flagged locate) or a
       // locate-error; silence for 8 s gets an honest timeout line.
-      if (manual && embedded) {
+      if (embedded || nativeHost) {
         document.getElementById('status').textContent = 'Finding your location…';
-        window.parent.postMessage(JSON.stringify({ type: 'locate-request' }), '*');
+        sendToHost({ type: 'locate-request', manual: !!manual });
         clearTimeout(locateTimer);
         locateTimer = setTimeout(function () {
-          document.getElementById('status').textContent = 'Couldn’t get your location — the app didn’t answer, try again';
-        }, 8000);
+          document.getElementById('status').textContent = 'Could not confirm your location — try again';
+        }, 45000);
         return;
       }
       if (!navigator.geolocation) {
@@ -869,7 +886,7 @@
           locateBtn.classList.remove('maplibregl-ctrl-geolocate-waiting');
           // Round 11: name the real reason (1 denied / 2 unavailable /
           // 3 timeout) instead of the same line for all three.
-          if (manual) document.getElementById('status').textContent = 'Couldn’t get your location — ' + (e && e.code === 1 ? 'location denied in this browser' : e && e.code === 3 ? 'location timed out' : 'location unavailable') + ', keeping current view';
+          if (manual || input.source === 'default') document.getElementById('status').textContent = 'Could not confirm your location — ' + (e && e.code === 1 ? 'location denied in this browser' : e && e.code === 3 ? 'location timed out' : 'location unavailable');
         },
         { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
       );
@@ -879,6 +896,7 @@
     // "locate me" button). Rendered immediately; places reload for it.
     function setUserLocation(lat, lng) {
       userLat = lat; userLng = lng;
+      hasUserLocation = true;
       map.flyTo({ center: [userLng, userLat], zoom: 15 });
       staticDirty = true; renderLayers();
       loadPlacesFor(userLat, userLng);
@@ -891,19 +909,21 @@
       // unless the parent proved provenance (placesSource=google-places,
       // allowlisted in readInput), in which case the honest label is
       // 'via Google Places'.
-      placesSource = input.placesSource === 'google-places' ? 'google-places' : 'unverified';
+      placesSource = input.placesSource === 'google-places' || input.placesSource === 'overpass'
+        ? input.placesSource
+        : 'unverified';
       cachedAgeMs = null;
       applyPlaces(input.places);
+    } else if (input.source === 'default') {
+      // The default centre is camera-only. Never look up local places or
+      // draw a user marker until a real location has been confirmed.
+      document.getElementById('status').textContent = 'Finding your location…';
+      locateMe(false);
+    } else if (embedded || nativeHost) {
+      document.getElementById('status').textContent = 'Finding safe places nearby…';
+      sendToHost({ type: 'places-request', lat: userLat, lng: userLng });
     } else {
       loadPlacesFor(userLat, userLng);
-    }
-
-    // Current location: only when no explicit coords were given (WebView
-    // data / URL params already pin the position). The map already painted
-    // at the default centre, so a slow or denied permission never blocks
-    // the 1–2 s load — the map glides to the real position when it lands.
-    if (input.source === 'default') {
-      locateMe(false); // gated on accuracy; a denied/coarse fix stays on the default centre
     }
   }
 
@@ -937,3 +957,4 @@
     initSafe();
   }
 })();
+
