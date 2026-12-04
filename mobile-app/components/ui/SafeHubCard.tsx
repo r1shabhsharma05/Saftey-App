@@ -33,20 +33,19 @@ interface Props {
 export default function SafeHubCard({ place, width = 148, ctaLabel = 'Get directions' }: Props) {
   const meta = categoryMeta(place.category);
   // One labelled distance per surface: the fetch-time straight-line
-  // distanceKm when the fetch annotated one, else the live haversine
-  // metres as before. The "straight-line" qualifier is the label —
-  // this number is never the route card's road distance.
+  // distanceKm when the fetch annotated one. Round 10: no live
+  // fallback — a place without an annotation shows '—' instead of a
+  // per-render recomputed number that drifts as GPS settles. The
+  // "straight-line" qualifier is the label — this number is never the
+  // route card's road distance.
   const distKm =
     typeof place.distanceKm === 'number' && Number.isFinite(place.distanceKm) ? place.distanceKm : null;
-  const dist = place.distance ?? 0;
   const displayDist =
     distKm !== null
       ? distKm >= 1
         ? `${distKm.toFixed(1)} km`
         : `${Math.round(distKm * 1000)} m`
-      : dist > 1000
-        ? `${(dist / 1000).toFixed(1)} km`
-        : `${Math.round(dist)} m`;
+      : '—';
   const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${place.lat},${place.lng}`;
   const openDirections = () => Linking.openURL(directionsUrl);
 

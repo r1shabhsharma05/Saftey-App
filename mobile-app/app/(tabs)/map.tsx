@@ -139,6 +139,8 @@ export default function SafeMapScreen() {
                   lng: number;
                   name?: unknown;
                   category?: unknown;
+                  distanceKm?: unknown;
+                  walkMinutes?: unknown;
                 };
                 return {
                   id: q.id ?? `${q.lat},${q.lng}`,
@@ -146,6 +148,10 @@ export default function SafeMapScreen() {
                   lng: q.lng,
                   name: typeof q.name === 'string' ? q.name : undefined,
                   category: typeof q.category === 'string' ? q.category : undefined,
+                  // Round 10: keep the fetch-time distance — the map
+                  // page displays it frozen instead of recomputing live.
+                  distanceKm: typeof q.distanceKm === 'number' && Number.isFinite(q.distanceKm) ? q.distanceKm : undefined,
+                  walkMinutes: typeof q.walkMinutes === 'number' && Number.isFinite(q.walkMinutes) ? q.walkMinutes : undefined,
                 };
               });
             if (fetched.length > 0) {

@@ -785,7 +785,18 @@ export default function TacticalDashboard() {
   // entry: re-stamping on reuse would slide the TTL forward forever
   // and the cache would never age.
   const commitSafePlaces = (places: any[], lat: string, lng: string, restamp = true) => {
-    updateCachedPlaces(places);
+    // Round 10: a reused cache carries distances measured from the
+    // original fetch fix — re-annotate from the current settled fix
+    // (haversine, 0.01 km) so the numbers never drift between loads.
+    // Fresh fetches keep the backend's own annotation untouched.
+    const settled = restamp
+      ? places
+      : places.map((p: any) => {
+          if (!Number.isFinite(p?.lat) || !Number.isFinite(p?.lng)) return p;
+          const km = Math.round((calculateDistance(parseFloat(lat), parseFloat(lng), p.lat, p.lng) / 1000) * 100) / 100;
+          return { ...p, distanceKm: km, walkMinutes: Math.max(1, Math.round((km * 1000) / 80)) };
+        });
+    updateCachedPlaces(settled);
     setSafePlacesState(places.length > 0 ? 'ready' : 'empty');
     if (places.length > 0 && restamp) {
       AsyncStorage.setItem(
@@ -793,7 +804,7 @@ export default function TacticalDashboard() {
         JSON.stringify({ lat: parseFloat(lat), lng: parseFloat(lng), ts: Date.now(), places }),
       ).catch(() => {});
     }
-    const rankedAll = rankSafePlaces(places, parseFloat(lat), parseFloat(lng));
+    const rankedAll = rankSafePlaces(settled, parseFloat(lat), parseFloat(lng));
     const namedPolice = rankedAll.filter((p) => p.category === 'police' && isNamedPlace(p));
     if (namedPolice.length > 0) {
       setNearestStation(namedPolice[0].name || 'Police Station Nearby');
@@ -2429,10 +2440,7 @@ export default function TacticalDashboard() {
                   ? distKm >= 1
                     ? `${distKm.toFixed(1)} km`
                     : `${Math.round(distKm * 1000)} m`
-                  : (() => {
-                      const m = Math.round(station.distance || 0);
-                      return m > 1000 ? `${(m / 1000).toFixed(1)} km` : `${m} m`;
-                    })();
+                  : '—';
               return (
                 <PoliceStationCard
                   key={`${station.id}-${idx}`}

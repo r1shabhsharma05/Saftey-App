@@ -35,9 +35,14 @@
     var name = typeof p.name === 'string' && p.name.trim()
       ? p.name.trim()
       : (CATEGORY_LABELS[category] || 'Safe place');
+    // Round 10: carry the fetch-time distance through — the card
+    // displays it frozen at the predict fix, never recomputed live.
+    var distanceKm = (typeof p.distanceKm === 'number' && isFinite(p.distanceKm) && p.distanceKm >= 0) ? p.distanceKm : null;
+    var walkMinutes = (typeof p.walkMinutes === 'number' && isFinite(p.walkMinutes) && p.walkMinutes >= 0) ? p.walkMinutes : null;
     return {
       id: (typeof p.id === 'string' || typeof p.id === 'number') ? p.id : (lat + ',' + lng),
-      lat: lat, lng: lng, name: name, category: category
+      lat: lat, lng: lng, name: name, category: category,
+      distanceKm: distanceKm, walkMinutes: walkMinutes
     };
   }
   function validatePlaces(list) {
@@ -447,8 +452,13 @@
 
     function selectPlace(place) {
       state.nearest = place;
-      var dist = haversine(userLat, userLng, place.lat, place.lng);
-      var mins = Math.max(1, Math.round(dist / 80)); // ~80 m/min walking
+      // Round 10: display the fetch-time distance, frozen at the
+      // predict fix — recomputing haversine from the live dot drifted
+      // 4.5 → 4.0 km between loads on ~4 m of GPS movement.
+      var distKm = (typeof place.distanceKm === 'number' && isFinite(place.distanceKm)) ? place.distanceKm : null;
+      var dist = distKm !== null ? distKm * 1000 : haversine(userLat, userLng, place.lat, place.lng);
+      var mins = (typeof place.walkMinutes === 'number' && isFinite(place.walkMinutes))
+        ? place.walkMinutes : Math.max(1, Math.round(dist / 80)); // ~80 m/min walking
       document.getElementById('safeName').textContent = place.name;
       document.getElementById('safeMeta').textContent =
         (CATEGORY_LABELS[place.category] || 'Safe place') + ' · ' + fmtDistance(dist) + ' away · ~' + mins + ' min walk';
@@ -459,15 +469,30 @@
     }
 
     // Round 8: the sandboxed iframe's Origin is null, so the backend
-    // sends no ACAO for its /route fetch and every embedded route
-    // fell back to a straight line. Embedded, the parent (map.web.tsx)
-    // fetches /route with the app origin and postMessages the geometry
-    // back (see the 'route' message below) — the iframe only ever
-    // fetches directly when it has a real origin (top-level view /
-    // native WebView). A parent that never answers still gets the
-    // straight-line fallback after 30 s + one retry, never a hang.
-    var pendingRoute = null; // { place, id, finish, retry, timer } awaiting the parent
+    // sends no ACAO for its /route fetch. Embedded, the parent
+    // (map.web.tsx) fetches /route with the app origin and postMessages
+    // the geometry back (see the 'route' message below) — the iframe
+    // only ever fetches directly when it has a real origin (top-level
+    // view / native WebView). A parent that never answers gets the
+    // honest "Route unavailable" status after 30 s + one retry, never
+    // a hang and never a straight line (round 10).
+    // Round 10: no straight-line fallback anywhere — a missing road
+    // route is an honest status + a Retry affordance (the Navigate
+    // button re-runs loadRoute for the selected place), never a drawn
+    // 2-point segment pretending to be a route.
+    function routeUnavailable() {
+      state.route = null; staticDirty = true; renderLayers();
+      document.getElementById('status').textContent = 'Route unavailable — couldn’t load the road route';
+      var nav = document.getElementById('navBtn');
+      if (nav) nav.textContent = 'Retry route';
+    }
+    function resetNavLabel() {
+      var nav = document.getElementById('navBtn');
+      if (nav) nav.textContent = 'Navigate →';
+    }
+    var pendingRoute = null; // { place, id, finish, retry, noRetry, timer } awaiting the parent
     var routeReqSeq = 0; // Round 9: request ids, so a late/superseded answer is dropped, not applied
+    var placesGen = 0; // Round 10: monotonic generation of applied places payloads (parent + iframe)
     function loadRoute(place) {
       if (embedded) return requestRouteFromParent(place);
       return fetchRoute(userLat, userLng, place.lat, place.lng)
@@ -481,11 +506,9 @@
           coords.push([place.lng, place.lat]);
           route.geometry.coordinates = coords;
           state.route = route; staticDirty = true; renderLayers();
+          resetNavLabel();
         })
-        .catch(function () {
-          state.route = { geometry: { coordinates: [[userLng, userLat], [place.lng, place.lat]] } };
-          staticDirty = true; renderLayers();
-        });
+        .catch(function () { routeUnavailable(); });
     }
     function requestRouteFromParent(place) {
       return new Promise(function (resolve) {
@@ -493,41 +516,52 @@
         var attempts = 0;
         function fallback(reason) {
           if (done) return; done = true;
-          // TEMP-DIAG round 9: remove after the retest proves the route mechanism.
-          if (typeof console !== 'undefined' && console.warn) console.warn('SafeMap route fallback: straight line, reason:', reason);
-          state.route = { geometry: { coordinates: [[userLng, userLat], [place.lng, place.lat]] } };
-          staticDirty = true; renderLayers();
+          routeUnavailable();
           resolve();
         }
         function attempt() {
           if (done) return;
           attempts += 1;
           var id = ++routeReqSeq;
-          var req = { place: place, id: id, finish: null, retry: null, timer: null };
+          var req = { place: place, id: id, finish: null, retry: null, noRetry: null, timer: null };
           req.finish = function (coords) {
             if (done) return; done = true;
             clearTimeout(req.timer);
-            if (pendingRoute === req) pendingRoute = null;
+            // Round 10: a re-seed supersedes this request (the message
+            // handler cleared pendingRoute) — a late Delhi answer must
+            // not draw over the Mathura pins.
+            if (pendingRoute !== req) { resolve(); return; }
+            pendingRoute = null;
             var c = coords.slice();
             c.unshift([userLng, userLat]);
             c.push([place.lng, place.lat]);
             state.route = { geometry: { coordinates: c } };
             staticDirty = true; renderLayers();
+            resetNavLabel();
             resolve();
           };
-          // TEMP-DIAG round 9: a timeout or a parent route-error
-          // retries once immediately instead of waiting out the timer.
+          // A timeout or a parent route-error retries once immediately
+          // instead of waiting out the timer — but only for transient
+          // failures (timeout / 5xx). A deterministic failure (too-far
+          // / bad-request) goes straight to fallback via noRetry: a
+          // retry would get the same 400.
           req.retry = function (reason) {
             if (done) return;
             clearTimeout(req.timer);
             if (pendingRoute !== req) { done = true; resolve(); return; } // superseded: a newer request owns the route now
             pendingRoute = null;
             if (attempts < 2) {
-              if (typeof console !== 'undefined' && console.warn) console.warn('SafeMap route retry, id:', id, 'reason:', reason);
               attempt();
             } else {
               fallback(reason);
             }
+          };
+          req.noRetry = function (reason) {
+            if (done) return;
+            clearTimeout(req.timer);
+            if (pendingRoute !== req) { done = true; resolve(); return; } // superseded
+            pendingRoute = null;
+            fallback(reason);
           };
           // Round 9: 30 s, not 10 — the parent allows its fetch 15 s
           // plus a cold Render start, so a 10 s timer fired before
@@ -560,7 +594,11 @@
         return null;
       }
       var ranked = places.slice().sort(function (a, b) {
-        return haversine(userLat, userLng, a.lat, a.lng) - haversine(userLat, userLng, b.lat, b.lng);
+        // Round 10: rank on the stored fetch-time distance when the
+        // fetch annotated one — same frozen value the card displays.
+        var da = (typeof a.distanceKm === 'number' && isFinite(a.distanceKm)) ? a.distanceKm * 1000 : haversine(userLat, userLng, a.lat, a.lng);
+        var db = (typeof b.distanceKm === 'number' && isFinite(b.distanceKm)) ? b.distanceKm * 1000 : haversine(userLat, userLng, b.lat, b.lng);
+        return da - db;
       });
       document.getElementById('loading').classList.add('hidden');
       var routed = null;
@@ -603,10 +641,16 @@
     // Round 8: always re-fetch for the SELECTED place (the old
     // `if (!state.route)` gate never fired — the first load already
     // set a route — so Navigate redrew the stale line), and the fit
-    // runs on the fresh geometry in loadRoute's .then(), straight
-    // line included.
+    // runs on the fresh geometry in loadRoute's .then(). Round 10: no
+    // route, no fit — fitToRoute returns early without road geometry.
     function fitToRoute(place) {
-      var coords = state.route ? state.route.geometry.coordinates : null;
+      // Round 10: fit only on confirmed road geometry — never on a
+      // fallback segment (there is none any more: no route = no fit).
+      // map.stop() cancels any in-flight applyPlaces fit before the
+      // route fit starts, so the two never fight.
+      if (!state.route) return;
+      map.stop();
+      var coords = state.route.geometry.coordinates;
       var pts = coords && coords.length >= 2 ? coords : [[userLng, userLat], [place.lng, place.lat]];
       var lons = pts.map(function (p) { return p[0]; });
       var lats = pts.map(function (p) { return p[1]; });
@@ -654,25 +698,32 @@
           if (routeValid && pendingRoute && d.id === pendingRoute.id) {
             var req = pendingRoute; pendingRoute = null;
             req.finish(d.coordinates);
-          } else if (pendingRoute) {
-            // TEMP-DIAG round 9: remove after the retest proves the route mechanism.
-            if (typeof console !== 'undefined' && console.warn) console.warn('SafeMap route answer dropped: stale id', d.id, 'current:', pendingRoute.id);
           }
           return;
         }
         // Round 9: the parent posts its fetch failure instead of
         // staying silent, so the iframe retries at once rather than
-        // waiting out the 30 s timer.
+        // waiting out the 30 s timer. Round 10: deterministic failures
+        // (too-far / bad-request) are never retried — only timeout/5xx.
         if (d && d.type === 'route-error' && pendingRoute && d.id === pendingRoute.id) {
-          pendingRoute.retry('parent route fetch failed');
+          if (d.reason === 'too-far' || d.reason === 'bad-request') pendingRoute.noRetry(d.reason);
+          else pendingRoute.retry('parent route fetch failed');
           return;
         }
         if (d && validCoords(Number(d.lat), Number(d.lng))) {
+          // Round 10: generation guard — a payload older than the
+          // latest applied one (setup Delhi predict racing the Mathura
+          // re-seed) is dropped before it moves the dot or the pins.
+          var gen = isFinite(Number(d.gen)) ? Number(d.gen) : null;
+          if (gen !== null && gen < placesGen) return;
           userLat = Number(d.lat); userLng = Number(d.lng);
           map.flyTo({ center: [userLng, userLat], zoom: 15 });
           staticDirty = true; renderLayers(); // move the user dot to the refined fix
           var places = validatePlaces(d.places);
           if (places) {
+            if (gen !== null) placesGen = gen; else placesGen += 1;
+            placesToken++; // drop any in-flight loadPlacesFor for the old centre
+            pendingRoute = null; // drop any pending route request for the old centre
             placesSource = d.source === 'google-places' ? 'google-places' : 'unverified'; cachedAgeMs = null;
             var routed = applyPlaces(places);
             // Round 9: a refined fix that moves the dot must move the
@@ -727,9 +778,12 @@
           if (token !== placesToken) return;
           savePlacesCache(lat, lng, places); applyPlaces(places);
         })
-        .catch(function () {
+        .catch(function (e) {
           if (token !== placesToken) return;
-          if (!cached) document.getElementById('status').textContent = 'Safe places unavailable — check connection';
+          // Round 10: a failed refresh never overwrites the live
+          // status while pins are on screen — and when there is
+          // nothing to show, name the reason the fetch chain knows.
+          if (!cached && state.places.length === 0) document.getElementById('status').textContent = 'Safe places unavailable — ' + (e && e.message ? e.message : 'check connection');
         });
     }
 
@@ -767,9 +821,6 @@
         },
         function (e) {
           locateBtn.classList.remove('maplibregl-ctrl-geolocate-waiting');
-          // Round 8: log the code (1 denied / 2 unavailable / 3
-          // timeout) — the toast alone cannot tell them apart.
-          if (typeof console !== 'undefined' && console.warn) console.warn('SafeMap geolocation error code:', e && e.code);
           if (manual) document.getElementById('status').textContent = 'Couldn’t get your location — keeping current view';
         },
         { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }

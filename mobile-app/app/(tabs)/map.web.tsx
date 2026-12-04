@@ -18,7 +18,7 @@ import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { Theme } from '@/constants/theme';
 import { getBackendUrl } from '@/utils/backendUrl';
 import { calculateDistance } from '@/utils/escapeLogic';
-import { getFastFix } from '@/utils/location';
+import { getFastFix, getFreshFix } from '@/utils/location';
 
 const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map';
 const MAX_URL_PLACES = 50;
@@ -29,6 +29,10 @@ interface MapPlace {
   lng: number;
   name?: string;
   category?: string;
+  // Round 10: fetch-time straight-line distance, frozen at the predict
+  // fix — the map page displays it instead of recomputing live.
+  distanceKm?: number | null;
+  walkMinutes?: number | null;
 }
 
 // Round 9: one mapping for predict payloads — the setup fetch and the
@@ -50,6 +54,8 @@ function toMapPlaces(list: unknown): MapPlace[] {
         lng: number;
         name?: unknown;
         category?: unknown;
+        distanceKm?: unknown;
+        walkMinutes?: unknown;
       };
       return {
         id: q.id ?? `${q.lat},${q.lng}`,
@@ -57,6 +63,8 @@ function toMapPlaces(list: unknown): MapPlace[] {
         lng: q.lng,
         name: typeof q.name === 'string' ? q.name : undefined,
         category: typeof q.category === 'string' ? q.category : undefined,
+        distanceKm: typeof q.distanceKm === 'number' && Number.isFinite(q.distanceKm) ? q.distanceKm : undefined,
+        walkMinutes: typeof q.walkMinutes === 'number' && Number.isFinite(q.walkMinutes) ? q.walkMinutes : undefined,
       };
     });
 }
@@ -78,7 +86,18 @@ export default function SafeMapScreen() {
   // Round 9: has the iframe's page finished loading (so a postMessage
   // will be heard), and a pins payload waiting for that load.
   const iframeLoadedRef = useRef(false);
-  const forwardOnLoadRef = useRef<{ lat: number; lng: number; places: MapPlace[] } | null>(null);
+  const forwardOnLoadRef = useRef<{ lat: number; lng: number; places: MapPlace[]; gen: number } | null>(null);
+  // Round 10: monotonic generation for places payloads — the iframe
+  // drops any payload older than the latest it applied, so a slow
+  // setup-Delhi predict can never overwrite a Mathura re-seed.
+  const placesGenRef = useRef(0);
+  const makePlacesPayload = (lat: number, lng: number, places: MapPlace[]) => ({
+    lat,
+    lng,
+    places,
+    source: 'google-places' as const,
+    gen: ++placesGenRef.current,
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -108,6 +127,9 @@ export default function SafeMapScreen() {
                 lng: p.lng,
                 name: typeof p.name === 'string' ? p.name : undefined,
                 category: typeof p.category === 'string' ? p.category : undefined,
+                // Round 10: cached pins keep their fetch-time distance.
+                distanceKm: typeof p.distanceKm === 'number' && Number.isFinite(p.distanceKm) ? p.distanceKm : undefined,
+                walkMinutes: typeof p.walkMinutes === 'number' && Number.isFinite(p.walkMinutes) ? p.walkMinutes : undefined,
               }));
           }
         }
@@ -115,31 +137,32 @@ export default function SafeMapScreen() {
         // Cache is optional — the map page fetches places itself.
       }
 
-      // P1: never await a fresh GPS fix before painting the map —
-      // getFastFix returns the cached last-known fix instantly (and
-      // refines in the background; the page re-centres itself when
-      // the fresh fix lands). The old await here could spin for
-      // minutes on a slow GPS fix. fixAgeMs stamps how stale the
-      // seed is, so the page never mistakes a cached fix for fresh.
+      // P1: never await a fresh GPS fix before painting the map when
+      // a cached fix exists — getFastFix returns the cached last-known
+      // fix instantly (and refines in the background; the page
+      // re-centres itself when the fresh fix lands). Round 10: with
+      // NO cached fix, the 30 s wait below runs before painting —
+      // painting the Delhi default instead seeded the wrong city and
+      // the race it caused. fixAgeMs stamps how stale the seed is, so
+      // the page never mistakes a cached fix for fresh.
       let fixAgeMs = -1;
       // Round 8 (E4): take the refined background fix too — the seed
-      // must not stay frozen at setup time. The callback posts it to
-      // the iframe when one exists (and updates seedRef so the route
-      // fetch uses fresh coords); if no iframe exists yet, the onload
-      // handler below forwards the refined seed instead.
+      // must not stay frozen at setup time. The callback re-seeds the
+      // iframe with fresh coords + predict pins (and updates seedRef
+      // so the route fetch uses fresh coords); if no iframe exists
+      // yet, the onload handler below forwards the payload instead.
       // Round 9: the refined fix RE-SEEDS the map — re-fetch predict
-      // at the new fix and post {lat, lng, places,
-      // source:'google-places'} to the live iframe, so the pins and
-      // the route move with the dot. Never the dot alone, never a
-      // silent fall back to the Delhi default. If the iframe is not
-      // listening yet, the payload waits in forwardOnLoadRef and the
-      // onload handler forwards it. A failed predict leaves the dot
-      // move in place and the old pins standing — the honest fallback,
+      // at the new fix and post ONE atomic {lat, lng, places, source,
+      // gen} message to the live iframe, so the pins and the route
+      // move with the dot. Never the dot alone (round 10: the bare
+      // {lat, lng} post is deleted — it left Delhi pins under a
+      // Mathura dot), never a silent fall back to the Delhi default.
+      // If the iframe is not listening yet, the payload waits in
+      // forwardOnLoadRef and the onload handler forwards it. A failed
+      // predict leaves the old pins standing — the honest fallback,
       // not a silent re-seed to the wrong city.
       const fast = await getFastFix((fix) => {
         seedRef.current = { lat: fix.latitude, lng: fix.longitude };
-        const frame = iframeRef.current;
-        frame?.contentWindow?.postMessage({ lat: fix.latitude, lng: fix.longitude }, '*');
         void (async () => {
           try {
             const controller = new AbortController();
@@ -149,39 +172,37 @@ export default function SafeMapScreen() {
               { signal: controller.signal }
             );
             clearTimeout(timer);
-            if (!res.ok) {
-              // TEMP-DIAG round 9: remove after the retest proves the re-seed.
-              console.warn('[SafeMap reseed] predict status:', res.status, 'for', fix.latitude, fix.longitude);
-              return;
-            }
+            if (!res.ok) return;
             const data: unknown = await res.json();
             const places = toMapPlaces((data as { places?: unknown })?.places);
-            if (places.length === 0) {
-              // TEMP-DIAG round 9: remove after the retest proves the re-seed.
-              console.warn('[SafeMap reseed] predict empty for', fix.latitude, fix.longitude);
-              return;
-            }
-            const payload = { lat: fix.latitude, lng: fix.longitude, places, source: 'google-places' as const };
+            if (places.length === 0) return;
+            const payload = makePlacesPayload(fix.latitude, fix.longitude, places);
             const live = iframeRef.current;
             if (live && iframeLoadedRef.current) {
               live.contentWindow?.postMessage(payload, '*');
             } else {
               forwardOnLoadRef.current = payload;
             }
-            // TEMP-DIAG round 9: remove after the retest proves the re-seed.
-            console.warn('[SafeMap reseed] posted', places.length, 'places for', fix.latitude, fix.longitude);
           } catch {
-            // TEMP-DIAG round 9: remove after the retest proves the re-seed.
-            console.warn('[SafeMap reseed] predict fetch failed for', fix.latitude, fix.longitude);
+            // Predict failed — the old pins stay; the dot does not
+            // move without them.
           }
         })();
       });
-      if (fast) {
-        lat = fast.latitude;
-        lng = fast.longitude;
-        fixAgeMs = Date.now() - fast.timestamp;
+      // Round 10: no cached fix on a direct-URL load (the cache is
+      // memory-only on web, and getLastKnownPositionAsync returns null
+      // in a browser) — wait up to 30 s for a real fix instead of
+      // painting the Delhi default. getFreshFix takes the timeout
+      // (8 s default); the background refine above already timed out
+      // by the time this runs, so there is no duplicate callback.
+      let fix = fast;
+      if (!fix) fix = await getFreshFix(30000);
+      if (fix) {
+        lat = fix.latitude;
+        lng = fix.longitude;
+        fixAgeMs = Date.now() - fix.timestamp;
       }
-      seedRef.current = { lat, lng };
+      seedRef.current = fix ? { lat, lng } : null;
 
       // The cache is a bare array — no location, no timestamp — so it
       // can be pins fetched somewhere else entirely (1 Dec retest:
@@ -199,7 +220,11 @@ export default function SafeMapScreen() {
       // predict-first chain + the parent predict fetch below supply
       // live pins.
       const MAX_CACHE_NEAREST_M = 5_000;
-      if (places.length > 0) {
+      // Round 10: without a real fix there is no centre to measure
+      // nearness from — drop the cached pins outright; the page's own
+      // geolocation chain supplies live pins for the real fix.
+      if (!fix) places = [];
+      else if (places.length > 0) {
         const nearestM = Math.min(
           ...places.map((p) => calculateDistance(lat, lng, p.lat, p.lng))
         );
@@ -207,6 +232,16 @@ export default function SafeMapScreen() {
       }
 
       if (cancelled) return;
+      if (!fix) {
+        // Round 10: Delhi is never a seed — only a last-resort camera
+        // centre inside the page, with no places fetch. Paint the bare
+        // URL (no lat/lng params) so readInput() returns source
+        // 'default' and the iframe's own locateMe + loadPlacesFor run
+        // on the real fix when it lands.
+        setMapUrl(base);
+        paintedSeedRef.current = null;
+        return;
+      }
       const params = `lat=${lat}&lng=${lng}${fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : ''}`;
       // Provenance rides with the pins: predict pins are labelled
       // 'via Google Places' by the page; cache pins stay unverified.
@@ -246,16 +281,14 @@ export default function SafeMapScreen() {
             const data: unknown = await res.json();
             const fetched = toMapPlaces((data as { places?: unknown })?.places);
             if (fetched.length > 0 && !cancelled) {
+              const payload = makePlacesPayload(lat, lng, fetched);
               const frame = iframeRef.current;
               if (frame && iframeLoadedRef.current) {
-                frame.contentWindow?.postMessage(
-                  { lat, lng, places: fetched, source: 'google-places' },
-                  '*'
-                );
+                frame.contentWindow?.postMessage(payload, '*');
               } else if (frame) {
                 // Iframe created but its page not listening yet —
                 // the onload handler forwards this payload.
-                forwardOnLoadRef.current = { lat, lng, places: fetched };
+                forwardOnLoadRef.current = payload;
               } else {
                 // No iframe yet (predict beat the first paint) —
                 // fall back to the URL transport for this one load.
@@ -286,13 +319,11 @@ export default function SafeMapScreen() {
     iframe.src = mapUrl;
     iframe.title = 'Safe map';
     iframeRef.current = iframe;
-    // Round 8 (E4): if a refined fix landed before this iframe
-    // existed, forward it once the page is listening — the URL was
-    // built with the older seed.
     // Round 9: a pins payload that arrived before the page was
-    // listening (setup predict, or a refined-fix re-seed) goes first
-    // — it carries the coords too, so it supersedes the seed-only
-    // forward below.
+    // listening (setup predict, or a refined-fix re-seed) is forwarded
+    // once the page is listening — it carries the coords too, so it is
+    // the only forward. Round 10: the old seed-only {lat, lng} forward
+    // is deleted — it moved the dot without the pins.
     iframe.onload = () => {
       iframeLoadedRef.current = true;
       const pending = forwardOnLoadRef.current;
@@ -300,11 +331,6 @@ export default function SafeMapScreen() {
         forwardOnLoadRef.current = null;
         iframe.contentWindow?.postMessage({ ...pending, source: 'google-places' }, '*');
         return;
-      }
-      const seed = seedRef.current;
-      const painted = paintedSeedRef.current;
-      if (seed && painted && (seed.lat !== painted.lat || seed.lng !== painted.lng)) {
-        iframe.contentWindow?.postMessage({ lat: seed.lat, lng: seed.lng }, '*');
       }
     };
     // M-01: sandbox the map page — it renders URL-supplied data and
@@ -339,8 +365,10 @@ export default function SafeMapScreen() {
   // geometry back. Source-checked: only messages from our own iframe
   // are answered. Round 9: the reply echoes the request id (the
   // iframe drops answers for superseded requests), and a failed
-  // fetch posts {type:'route-error', id} so the iframe retries at
-  // once instead of waiting out its 30 s timer.
+  // fetch posts {type:'route-error', id, reason} so the iframe retries
+  // at once instead of waiting out its 30 s timer. Round 10: the
+  // error carries a reason — 'too-far' / 'bad-request' are
+  // deterministic (never retried), 'timeout' / 'server' are transient.
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       const frame = iframeRef.current;
@@ -358,8 +386,15 @@ export default function SafeMapScreen() {
       const seed = seedRef.current;
       if (!seed || !Number.isFinite(toLat) || !Number.isFinite(toLng)) return;
       const reqId = msg.id;
+      // Round 10: check the 25 km backend cap BEFORE fetching — a
+      // Mathura seed against Delhi pins is ~300 km, a guaranteed 400
+      // that used to be fetched, retried, then drawn as a straight
+      // line. Answer 'too-far' at once; the iframe does not retry it.
+      if (calculateDistance(seed.lat, seed.lng, toLat, toLng) > 25_000) {
+        frame.contentWindow?.postMessage({ type: 'route-error', id: reqId, reason: 'too-far' }, '*');
+        return;
+      }
       void (async () => {
-        const started = Date.now();
         try {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 15000);
@@ -368,23 +403,22 @@ export default function SafeMapScreen() {
             { signal: controller.signal }
           );
           clearTimeout(timer);
-          // TEMP-DIAG round 9: remove after the retest proves the route mechanism.
-          console.warn('[SafeMap route] id:', reqId, 'seed:', seed.lat, seed.lng, 'to:', toLat, toLng, 'status:', res.status, 'ms:', Date.now() - started);
           if (!res.ok) {
-            frame.contentWindow?.postMessage({ type: 'route-error', id: reqId }, '*');
+            frame.contentWindow?.postMessage(
+              { type: 'route-error', id: reqId, reason: res.status >= 500 ? 'server' : 'bad-request' },
+              '*'
+            );
             return;
           }
           const data: unknown = await res.json();
           const coords = (data as { coordinates?: unknown })?.coordinates;
           if (!Array.isArray(coords) || coords.length < 2) {
-            frame.contentWindow?.postMessage({ type: 'route-error', id: reqId }, '*');
+            frame.contentWindow?.postMessage({ type: 'route-error', id: reqId, reason: 'bad-request' }, '*');
             return;
           }
           frame.contentWindow?.postMessage({ type: 'route', id: reqId, coordinates: coords }, '*');
-        } catch (err) {
-          // TEMP-DIAG round 9: remove after the retest proves the route mechanism.
-          console.warn('[SafeMap route] id:', reqId, 'fetch failed after', Date.now() - started, 'ms:', err instanceof Error ? err.message : err);
-          frame.contentWindow?.postMessage({ type: 'route-error', id: reqId }, '*');
+        } catch {
+          frame.contentWindow?.postMessage({ type: 'route-error', id: reqId, reason: 'timeout' }, '*');
         }
       })();
     };

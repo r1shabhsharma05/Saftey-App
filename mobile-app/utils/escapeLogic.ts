@@ -5,6 +5,10 @@ export interface SafePlace {
   name: string;
   category: 'police' | 'hospital' | 'crowd' | 'university' | 'hostel' | 'other';
   distance?: number;
+  /** Fetch-time straight-line distance in km (predict / Overpass
+   * annotation). Round 10: rankSafePlaces sorts on this when present
+   * instead of recomputing haversine from render-time GPS. */
+  distanceKm?: number | null;
   priorityScore?: number;
   /** D15 v1 safety score — from the backend when the proxy answered,
    *  computed locally (scorePlaceLocal) on the direct-Overpass fallback. */
@@ -187,7 +191,14 @@ export const rankSafePlaces = (places: SafePlace[], userLat: number, userLng: nu
   if (!Number.isFinite(userLat) || !Number.isFinite(userLng)) return [];
   const usable = places.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
   return usable.map(place => {
-    const distance = calculateDistance(userLat, userLng, place.lat, place.lng);
+    // Round 10: sort on the stored fetch-time distanceKm when the fetch
+    // annotated one — recomputing haversine from render-time GPS
+    // re-sorted rows on every fix jitter (SKS 4.5 → 4.0 km on ~4 m of
+    // movement). Places without an annotation fall back to haversine.
+    const distance =
+      typeof place.distanceKm === 'number' && Number.isFinite(place.distanceKm)
+        ? place.distanceKm * 1000
+        : calculateDistance(userLat, userLng, place.lat, place.lng);
     
     // Adjust distance mathematically based on safety category
     let perceivedDistance = distance;

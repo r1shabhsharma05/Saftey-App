@@ -1,7 +1,7 @@
 import { Tabs } from 'expo-router';
 import { CommonActions, type NavigationAction } from '@react-navigation/native';
-import React from 'react';
-import { StyleSheet, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { Theme } from '@/constants/theme';
 
@@ -10,7 +10,25 @@ import { Theme } from '@/constants/theme';
  * detached pill, hairline border, cyan glow, active icon in a tinted orb.
  */
 export default function TabLayout() {
+  // TEMP-PROBE round 10: visible on-screen tap probe (retests have no
+  // JS console) — counts pointerdowns reaching the page vs tabPress
+  // handler fires. Remove after the retest names the mechanism.
+  const [probe, setProbe] = useState({ seen: 0, tabPress: 0, last: 'no taps yet' });
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const h = (e: PointerEvent) => {
+      const t = e.target as HTMLElement;
+      setProbe((p) => ({
+        ...p,
+        seen: p.seen + 1,
+        last: `${t.tagName}.${typeof t.className === 'string' ? t.className.slice(0, 60) : ''} ${t.getAttribute?.('aria-label') ?? ''} @${new Date().toLocaleTimeString()}`,
+      }));
+    };
+    window.addEventListener('pointerdown', h, true);
+    return () => window.removeEventListener('pointerdown', h, true);
+  }, []);
   return (
+    <>
     <Tabs
       screenOptions={{
         tabBarActiveTintColor: Theme.colors.primary,
@@ -76,6 +94,7 @@ export default function TabLayout() {
               | undefined;
             if (!parent?.dispatchSync) return;
             try {
+              setProbe((p) => ({ ...p, tabPress: p.tabPress + 1 }));
               const tabsKey = navigation.getState().key;
               parent.dispatchSync({ type: 'PRELOAD', payload: { name: 'map' }, target: tabsKey });
               parent.dispatchSync({ ...CommonActions.navigate('map'), target: tabsKey });
@@ -137,6 +156,7 @@ export default function TabLayout() {
               | undefined;
             if (!parent?.dispatchSync) return;
             try {
+              setProbe((p) => ({ ...p, tabPress: p.tabPress + 1 }));
               const tabsKey = navigation.getState().key;
               parent.dispatchSync({ type: 'PRELOAD', payload: { name: 'explore' }, target: tabsKey });
               parent.dispatchSync({ ...CommonActions.navigate('explore'), target: tabsKey });
@@ -172,6 +192,15 @@ export default function TabLayout() {
         }}
       />
     </Tabs>
+    <View
+      pointerEvents="none"
+      style={{ position: 'absolute', top: 0, left: 0, right: 0, zIndex: 9999, backgroundColor: 'rgba(0,0,0,0.75)', padding: 6 }}
+    >
+      <Text style={{ color: '#fff', fontSize: 11 }}>
+        PROBE seen:{probe.seen} tabPress:{probe.tabPress} last:{probe.last}
+      </Text>
+    </View>
+    </>
   );
 }
 

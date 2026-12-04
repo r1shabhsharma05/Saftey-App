@@ -902,6 +902,38 @@ This section is deliberately honest — a safety app must not oversell itself.
   become directions targets. Temporary `TEMP-DIAG round 9` console warnings
   log route-request ids and timings — remove them once the retest proves the
   route mechanism.
+- **Round 10 (4 Dec):** the 11:53 retest on the round-9 build proved the
+  press death is real (fresh deploy, ~25 in-app taps, zero fired) and
+  found three map defects. The press diagnosis itself is a separate
+  track: a visible tap probe in the tab layout (coordinator-owned) plus
+  the narrow `3a483c5..87ebca0` regression window for the press path.
+  Map fixes in this round: (1) the Delhi-vs-Mathura seed race — with no
+  cached fix the setup waited up to 30 s for a real fix instead of
+  painting the Delhi default, and with still no fix it paints the bare
+  page URL so the iframe's own geolocation runs (Delhi survives only as
+  a last-resort camera centre, never a seed); the bare `{lat, lng}`
+  re-seed post is deleted, re-seeds send one atomic `{lat, lng, places,
+  source, gen}` payload, and a monotonic places generation counter
+  (parent + iframe) drops any payload older than the latest applied,
+  invalidating in-flight place/route loads for the old centre; the
+  "Safe places unavailable" status now fires only when no pins are on
+  screen, with the fetch error's reason. (2) Distance freeze — the
+  fetch-time `distanceKm`/`walkMinutes` ride through every map mapping
+  into the page, which displays and ranks on the stored value instead of
+  recomputing haversine from the live dot; cached places reused at a new
+  fix are re-annotated from the settled fix (haversine, 0.01 km); the
+  live-distance fallbacks in the hub card and police rows are deleted
+  ('—' when unannotated); the 5 km cache guard is unchanged, so no extra
+  predict quota is spent. (3) No straight-line fallback — a missing road
+  route is `state.route = null` plus "Route unavailable — couldn't load
+  the road route" with the Navigate button relabelled "Retry route"
+  (it re-runs `loadRoute`); the parent pre-checks the 25 km cap before
+  fetching and answers `route-error` with reason `too-far`, and the
+  iframe retries only timeout/5xx, never a deterministic 400; route
+  requests are gated on the places generation, and `fitToRoute` runs
+  only on confirmed road geometry after `map.stop()` cancels any
+  in-flight places fit. All `TEMP-DIAG round 9` console warnings are
+  removed.
 
 ---
 
