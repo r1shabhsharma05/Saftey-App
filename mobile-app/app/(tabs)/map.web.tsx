@@ -379,7 +379,56 @@ export default function SafeMapScreen() {
       } catch {
         return;
       }
+      // Round 11: predict + post a places payload for a fix — the
+      // locate-request answer. The refine callback in setup does the
+      // same inline; this effect cannot see setup's locals, so it
+      // lives here. The payload carries locate:true so the page
+      // recentres on the fix instead of treating it as a background
+      // refine. A failed lookup answers 'locate-error' — never silence.
+      const forwardPlacesFor = (lat: number, lng: number) => {
+        void (async () => {
+          try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 15000);
+            const res = await fetch(
+              `${getBackendUrl()}/safe-places/predict?lat=${lat}&lng=${lng}`,
+              { signal: controller.signal }
+            );
+            clearTimeout(timer);
+            if (!res.ok) throw new Error(`predict ${res.status}`);
+            const data: unknown = await res.json();
+            const places = toMapPlaces((data as { places?: unknown })?.places);
+            if (places.length === 0) throw new Error('predict empty');
+            frame.contentWindow?.postMessage(
+              { ...makePlacesPayload(lat, lng, places), locate: true },
+              '*'
+            );
+          } catch {
+            frame.contentWindow?.postMessage({ type: 'locate-error', reason: 'predict-failed' }, '*');
+          }
+        })();
+      };
       const msg = d as { type?: unknown; id?: unknown; place?: { lat?: unknown; lng?: unknown } };
+      // Round 11: the sandboxed iframe cannot use geolocation, so its
+      // "Find my location" asks the parent for the app's live fix.
+      // Prefer the seed the app already holds; on a cold load with no
+      // seed yet, take one fresh fix, else answer 'locate-error'.
+      if (msg && msg.type === 'locate-request') {
+        const seed = seedRef.current;
+        if (seed) {
+          forwardPlacesFor(seed.lat, seed.lng);
+          return;
+        }
+        void getFreshFix(8000).then((fresh) => {
+          if (fresh) {
+            seedRef.current = { lat: fresh.latitude, lng: fresh.longitude };
+            forwardPlacesFor(fresh.latitude, fresh.longitude);
+          } else {
+            frame.contentWindow?.postMessage({ type: 'locate-error', reason: 'no-fix' }, '*');
+          }
+        });
+        return;
+      }
       if (!msg || msg.type !== 'route-request' || !msg.place) return;
       const toLat = Number(msg.place.lat);
       const toLng = Number(msg.place.lng);

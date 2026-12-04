@@ -934,6 +934,46 @@ This section is deliberately honest — a safety app must not oversell itself.
   only on confirmed road geometry after `map.stop()` cancels any
   in-flight places fit. All `TEMP-DIAG round 9` console warnings are
   removed.
+- **Round 11 (5 Dec):** the 00:08 retest on the round-10 build answered
+  the press-death question — it is a ~2.5–3 min dead window right after
+  sign-in (probe `seen:0` through eight pointer inputs, then taps start
+  registering with no change made), not a permanent state; the seed race
+  is fixed (no Delhi places anywhere) and first-tap tests after the
+  window all pass. No in-app mechanism for the window was found (the
+  probe is a window capture-phase listener, which fires regardless of
+  covering elements — every overlay, gate and event-path candidate was
+  disproved), so the probe was rebuilt at the root: it now covers every
+  screen, counts pointerdown + click + touchstart separately, ticks a
+  1 s heartbeat, counts mounts, and persists counts in sessionStorage —
+  the retest reads it off the screen to name the mechanism (frozen
+  heartbeat = blocked thread; climbing mounts = remount loop;
+  clicks-only = synthetic taps; seen rising without nav = handler
+  fault; all frozen + ticking heartbeat + focus = browser-level
+  delivery). Map fixes in this round: (1) the route reply was silently
+  discarded — the `'route'` branch nulled `pendingRoute` before
+  `finish()`, which bails when `pendingRoute !== req`, so no route ever
+  drew and no "Route unavailable" ever showed; `finish()` now owns
+  clearing. (2) Columns were framed out, not missing — every re-seed
+  payload ran `map.flyTo({center, zoom: 15})`, undoing the one-time
+  `fitBounds`; the camera now reframes only on a real move (>500 m) or
+  an explicit locate tap. Labels were doubly invisible: `getSize: 13`
+  defaulted to `sizeUnits: 'meters'` (~3 px) and the
+  `CollisionFilterExtension` hid every label — labels are now
+  `sizeUnits: 'pixels'` with the extension removed. (3) "Find my
+  location" failed because geolocation is denied inside the sandboxed
+  iframe (opaque origin); embedded locate taps now ask the parent,
+  which answers with a full places payload or an honest `locate-error`.
+  Route-card freeze: the card shows by-road figures from a fresh
+  `GET /route` per load, and the backend races two OSRM hosts that
+  disagree (3.8 km / 214 s vs 6.5 km / 5199 s for the same trip) — the
+  card is now frozen per destination in AsyncStorage (<30 min, <500 m),
+  the pick is pinned by the same entry, and walk time is floored at
+  80 m/min (a 4.0 km walk can never show 4 min). Start journey
+  (Unauthorized) is a backend 401, not an app bug: the token is sent
+  fresh on every call and the backend fails closed when
+  `SUPABASE_URL` / `SUPABASE_ANON_KEY` are unset or belong to another
+  project — the owner must confirm both on safelife-backend in Vercel
+  (Production) and redeploy.
 
 ---
 

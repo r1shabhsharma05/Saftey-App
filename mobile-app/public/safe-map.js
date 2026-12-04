@@ -370,18 +370,19 @@
         id: 'labels', data: state.places,
         getPosition: function (d) { return [d.lng, d.lat, (d.category === 'police' ? 320 : 200) + 30]; },
         getText: function (d) { return d.name; },
-        getSize: 13, getColor: [244, 246, 251], getPixelOffset: [0, -10],
+        // Round 11: sizeUnits defaults to 'meters', so 13 meant a
+        // 13-metre-tall label — ~3 px at the settled zoom, invisible.
+        // Pixels keeps names legible at any zoom.
+        getSize: 13, sizeUnits: 'pixels', getColor: [244, 246, 251], getPixelOffset: [0, -10],
         fontFamily: 'system-ui, sans-serif', characterSet: 'auto', pickable: false,
         // Round 9 (H1): same depth-test failure as the columns — the
         // labels sit above the column tops, so they need the same fix.
         parameters: { depthTest: false },
-        // Dense centre: names print over each other — hide the
-        // overlapped ones instead of stacking them. collisionEnabled
-        // alone is inert: it only takes effect with the extension
-        // attached (vendored deck.gl 9.1.0 exposes it as
-        // deck.CollisionFilterExtension).
-        collisionEnabled: true,
-        extensions: [new deck.CollisionFilterExtension()]
+        // Round 11: the CollisionFilterExtension hid EVERY label in
+        // this scene (verified in isolation: extension on = zero
+        // labels, off = labels render) — dense-centre overlap is
+        // cosmetic, invisible names are a functional loss, so the
+        // extension goes and labels always draw.
       }));
       // Route line to nearest safe place
       if (state.showRoute && state.route) {
@@ -493,6 +494,7 @@
     var pendingRoute = null; // { place, id, finish, retry, noRetry, timer } awaiting the parent
     var routeReqSeq = 0; // Round 9: request ids, so a late/superseded answer is dropped, not applied
     var placesGen = 0; // Round 10: monotonic generation of applied places payloads (parent + iframe)
+    var locateTimer = null; // Round 11: watchdog for a parent locate answer (see locateMe)
     function loadRoute(place) {
       if (embedded) return requestRouteFromParent(place);
       return fetchRoute(userLat, userLng, place.lat, place.lng)
@@ -696,8 +698,14 @@
             return Array.isArray(c) && c.length >= 2 && validCoords(Number(c[1]), Number(c[0]));
           });
           if (routeValid && pendingRoute && d.id === pendingRoute.id) {
-            var req = pendingRoute; pendingRoute = null;
-            req.finish(d.coordinates);
+            // Round 11: finish() owns clearing pendingRoute — it
+            // bails when a re-seed has already superseded this
+            // request, and clears it itself on the good path.
+            // Nulling here first made finish() bail on EVERY reply:
+            // the reply arrived, validated and matched — then was
+            // silently discarded, so no route ever drew and no
+            // "Route unavailable" ever showed either.
+            pendingRoute.finish(d.coordinates);
           }
           return;
         }
@@ -710,14 +718,37 @@
           else pendingRoute.retry('parent route fetch failed');
           return;
         }
+        // Round 11: the parent's answer to a locate request (no live
+        // fix / places lookup failed) — say so on screen instead of
+        // leaving the "Finding your location…" line up.
+        if (d && d.type === 'locate-error') {
+          clearTimeout(locateTimer);
+          document.getElementById('status').textContent = d.reason === 'no-fix'
+            ? 'Couldn’t get your location — the app has no GPS fix yet'
+            : 'Couldn’t get your location — places lookup failed, try again';
+          return;
+        }
         if (d && validCoords(Number(d.lat), Number(d.lng))) {
           // Round 10: generation guard — a payload older than the
           // latest applied one (setup Delhi predict racing the Mathura
           // re-seed) is dropped before it moves the dot or the pins.
           var gen = isFinite(Number(d.gen)) ? Number(d.gen) : null;
           if (gen !== null && gen < placesGen) return;
+          clearTimeout(locateTimer); // a parent payload answers a locate request
+          // Round 11: a re-seed used to flyTo(zoom 15) on EVERY
+          // payload — after the first fitBounds framed user + nearest
+          // places, the re-seed yanked the camera tight onto the user
+          // and pushed every column off-frame (the settled view showed
+          // a flat map + dot only). Only reframe when the centre
+          // really moved (>500 m), or for an explicit locate tap
+          // (d.locate) — a small refine just moves the dot and the
+          // pins, and the camera stays where it is.
+          var movedM = haversine(userLat, userLng, Number(d.lat), Number(d.lng));
           userLat = Number(d.lat); userLng = Number(d.lng);
-          map.flyTo({ center: [userLng, userLat], zoom: 15 });
+          if (movedM > 500 || d.locate === true) {
+            map.flyTo({ center: [userLng, userLat], zoom: map.getZoom() });
+            fittedView = false; // applyPlaces re-fits user + places for the new centre
+          }
           staticDirty = true; renderLayers(); // move the user dot to the refined fix
           var places = validatePlaces(d.places);
           if (places) {
@@ -798,6 +829,21 @@
       return m >= 1000 ? Math.round(m / 1000) + ' km' : Math.round(m) + ' m';
     }
     function locateMe(manual) {
+      // Round 11: the sandboxed iframe (allow-scripts, opaque origin)
+      // cannot use geolocation — the browser denies it — so a manual
+      // tap asks the parent for the app's live fix instead of failing
+      // with the generic line. The parent answers with a full places
+      // payload (same shape as a re-seed, flagged locate) or a
+      // locate-error; silence for 8 s gets an honest timeout line.
+      if (manual && embedded) {
+        document.getElementById('status').textContent = 'Finding your location…';
+        window.parent.postMessage(JSON.stringify({ type: 'locate-request' }), '*');
+        clearTimeout(locateTimer);
+        locateTimer = setTimeout(function () {
+          document.getElementById('status').textContent = 'Couldn’t get your location — the app didn’t answer, try again';
+        }, 8000);
+        return;
+      }
       if (!navigator.geolocation) {
         if (manual) document.getElementById('status').textContent = 'Location not available on this device';
         return;
@@ -821,7 +867,9 @@
         },
         function (e) {
           locateBtn.classList.remove('maplibregl-ctrl-geolocate-waiting');
-          if (manual) document.getElementById('status').textContent = 'Couldn’t get your location — keeping current view';
+          // Round 11: name the real reason (1 denied / 2 unavailable /
+          // 3 timeout) instead of the same line for all three.
+          if (manual) document.getElementById('status').textContent = 'Couldn’t get your location — ' + (e && e.code === 1 ? 'location denied in this browser' : e && e.code === 3 ? 'location timed out' : 'location unavailable') + ', keeping current view';
         },
         { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
       );

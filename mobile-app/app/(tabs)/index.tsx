@@ -91,6 +91,74 @@ const PROFILE_CACHE_KEY = 'cachedProfile';
 const SAFE_PLACES_CACHE_TTL_MS = 5 * 60 * 1000;
 const SAFE_PLACES_CACHE_MAX_DIST_M = 5_000; // ~5 km — same guard as map.web.tsx:118-123
 
+// Round 11 (defect 4): the Route-to-safety card is frozen per
+// destination. GET /route races two OSRM hosts with Promise.any and
+// they disagree for identical coords — measured 5 Dec for the same
+// fix→SKS pair: project-osrm /foot answered (3770 m, 214 s) while
+// FOSSGIS routed-foot answered (6498 m, 5199 s). Every fresh fetch
+// is a coin toss between "4.0 km · 4 min" and "6.5 km · 1 hr 27 min",
+// and the badge swings 87↔67 with the duration. The entry below
+// holds the first sane answer (30 min / 500 m) and pins the pick in
+// the same entry: SKS (university, 3.6 km × 0.65 = 2.34) and Police
+// Jait (4.2 km × 0.6 = 2.52) sit ~180 m apart in perceived distance,
+// so any re-annotation flips the winner without a pin.
+const ROUTE_CARD_CACHE_KEY = 'routeCardCache';
+const ROUTE_CARD_TTL_MS = 30 * 60 * 1000;
+const ROUTE_CARD_MAX_MOVE_M = 500;
+// Walking floor: 80 m/min (~4.8 km/h). A /route answer faster than
+// this is not a walk — 214 s for 3770 m is car speed — so the
+// displayed time is never faster than the distance allows.
+const WALK_M_PER_MIN = 80;
+
+type RouteCardCacheEntry = {
+  placeId: string;
+  originLat: number;
+  originLng: number;
+  distanceM: number;
+  durationS: number;
+  coordinates: [number, number][];
+  exposureSafety: SafetyScore | null;
+  combinedSafety: SafetyScore | null;
+  ts: number;
+};
+
+// A corrupt or partial entry is dropped, never trusted — same rule
+// as the places cache above.
+const parseRouteCardCache = (raw: string | null): RouteCardCacheEntry | null => {
+  if (!raw) return null;
+  try {
+    const p = JSON.parse(raw);
+    if (
+      !p ||
+      typeof p.placeId !== 'string' ||
+      !Number.isFinite(p.originLat) ||
+      !Number.isFinite(p.originLng) ||
+      !Number.isFinite(p.distanceM) ||
+      !Number.isFinite(p.durationS) ||
+      !Array.isArray(p.coordinates) ||
+      !Number.isFinite(p.ts)
+    ) {
+      return null;
+    }
+    return {
+      ...p,
+      exposureSafety: isValidSafety(p.exposureSafety) ? p.exposureSafety : null,
+      combinedSafety: isValidSafety(p.combinedSafety) ? p.combinedSafety : null,
+    };
+  } catch {
+    return null;
+  }
+};
+
+// Fresh = written < 30 min ago within 500 m of the pin origin. Past
+// either bound the card refetches: a walk that far genuinely changes
+// the route, and a stale pin must not send the user to a place a
+// nearer one has since replaced.
+const routeCardCacheIsFresh = (entry: RouteCardCacheEntry, lat: string, lng: string): boolean =>
+  Date.now() - entry.ts < ROUTE_CARD_TTL_MS &&
+  calculateDistance(entry.originLat, entry.originLng, parseFloat(lat), parseFloat(lng)) <=
+    ROUTE_CARD_MAX_MOVE_M;
+
 // A place is a directions target only when it has a real name: the
 // Overpass fallback names an unnamed element after its category
 // ("POLICE"), and Google directions labels bare coordinates with the
@@ -315,6 +383,12 @@ export default function TacticalDashboard() {
   const [routeState, setRouteState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const routeKeyRef = useRef('');
   const routeInFlightRef = useRef(false);
+  // Round 11 (defect 4): the frozen route card, loaded once on mount
+  // (the pin + figures survive reloads — that is the whole point).
+  const [routeCardCache, setRouteCardCache] = useState<RouteCardCacheEntry | null>(null);
+  // The combined badge that rode with the frozen figures — the live
+  // combine would re-derive it from a fresh place score and drift.
+  const [frozenRouteSafety, setFrozenRouteSafety] = useState<SafetyScore | null>(null);
   // Whether a never-reached SOS sits in the local queue — drives the
   // persistent "SOS queued" pill (a dismissed banner must not hide
   // that an SOS is still unsent).
@@ -1991,15 +2065,51 @@ export default function TacticalDashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [cachedSafePlaces, parseFloat(lat).toFixed(3), parseFloat(lng).toFixed(3)],
   );
-  const routePlace = rankedPlaces.length > 0 ? rankedPlaces[0] : null;
+  // Round 11: the pick is pinned by the frozen card (see the consts
+  // above for why the perceived-distance margin cannot hold it).
+  // The pinned place stands while it is still listed, the user is
+  // within 500 m of the pin fix, and the entry is fresh; otherwise
+  // the top-ranked place wins and re-pins on the next /route fetch.
+  const routePlace = useMemo(
+    () => {
+      if (rankedPlaces.length === 0) return null;
+      const pinned = routeCardCache;
+      if (
+        pinned &&
+        lat !== 'Loading...' &&
+        lng !== 'Loading...' &&
+        routeCardCacheIsFresh(pinned, lat, lng)
+      ) {
+        const match = rankedPlaces.find((p) => String(p.id) === pinned.placeId);
+        if (match) return match;
+      }
+      return rankedPlaces[0];
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rankedPlaces, routeCardCache, parseFloat(lat).toFixed(3), parseFloat(lng).toFixed(3)],
+  );
 
   // D15: the route badge blends the destination's safety with the
   // walk's exposure (0.6 / 0.4) — a short walk to a closed cafe is not
-  // "safe" just because it is short.
+  // "safe" just because it is short. Round 11: the frozen badge wins
+  // while a frozen card is on screen, so a fresh place score cannot
+  // move it between loads.
   const routeSafety =
-    route && routePlace && routePlace.safety && route.safety
+    frozenRouteSafety ??
+    (route && routePlace && routePlace.safety && route.safety
       ? combineRouteSafety(routePlace.safety, route.safety)
-      : null;
+      : null);
+
+  // Round 11: load the frozen route card once — before the route
+  // effect below can fire, the pin must already be in state.
+  useEffect(() => {
+    AsyncStorage.getItem(ROUTE_CARD_CACHE_KEY)
+      .then((raw) => {
+        const entry = parseRouteCardCache(raw);
+        if (entry) setRouteCardCache(entry);
+      })
+      .catch(() => {});
+  }, []);
 
   // D14: fetch the walking route to the nearest-best place. The key
   // rounds the position to 3 decimals (~100 m): the route refetches
@@ -2009,6 +2119,23 @@ export default function TacticalDashboard() {
   useEffect(() => {
     if (!routePlace || lat === 'Loading...' || lng === 'Loading...') {
       setRouteState('idle');
+      return;
+    }
+    // Round 11: frozen card first — same destination, same figures,
+    // same badge, no fresh /route coin toss. The coordinates ride
+    // along so the journey polyline still works from the frozen card.
+    const cached = routeCardCache;
+    if (cached && cached.placeId === String(routePlace.id) && routeCardCacheIsFresh(cached, lat, lng)) {
+      setRoute({
+        coordinates: cached.coordinates,
+        distanceM: cached.distanceM,
+        durationS: cached.durationS,
+        safety:
+          cached.exposureSafety ??
+          scoreRouteLocal({ distanceM: cached.distanceM, durationS: cached.durationS }),
+      });
+      setFrozenRouteSafety(cached.combinedSafety);
+      setRouteState('ready');
       return;
     }
     const key = `${routePlace.id}|${parseFloat(lat).toFixed(3)},${parseFloat(lng).toFixed(3)}`;
@@ -2021,8 +2148,14 @@ export default function TacticalDashboard() {
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 15000);
+        // Rounded origin, same as the key: the request is identical
+        // for an identical key (and lands in the backend's own
+        // 3-decimal grid cache), so a refetch cannot smuggle in a
+        // different origin's geometry.
+        const fromLat = parseFloat(lat).toFixed(3);
+        const fromLng = parseFloat(lng).toFixed(3);
         const response = await fetch(
-          `${BACKEND_URL}/route?fromLat=${lat}&fromLng=${lng}&toLat=${routePlace.lat}&toLng=${routePlace.lng}`,
+          `${BACKEND_URL}/route?fromLat=${fromLat}&fromLng=${fromLng}&toLat=${routePlace.lat}&toLng=${routePlace.lng}`,
           { headers: await getAuthHeaders(), signal: controller.signal }
         );
         clearTimeout(timer);
@@ -2037,21 +2170,49 @@ export default function TacticalDashboard() {
           Number.isFinite(data.distanceM) &&
           Number.isFinite(data.durationS)
         ) {
+          // Round 11: never display a walk faster than 80 m/min.
+          // /route races two OSRM hosts and one of them answered
+          // 214 s for 3770 m (60 km/h — car speed, not a walk), so
+          // the raw duration is floored at the distance it covers.
+          // The floor also feeds the exposure score, so the badge
+          // cannot swing 90↔40 on the same trip.
+          const durationS = Math.max(
+            data.durationS,
+            Math.ceil((data.distanceM / WALK_M_PER_MIN) * 60),
+          );
           // D15: the backend scores the walk's exposure; an unusable or
           // missing score is computed locally from the same rule table
           // instead of hiding the badge.
           const exposure = isValidSafety(data.safety)
             ? data.safety
-            : scoreRouteLocal({ distanceM: data.distanceM, durationS: data.durationS });
-          setRoute({ coordinates: data.coordinates, distanceM: data.distanceM, durationS: data.durationS, safety: exposure });
+            : scoreRouteLocal({ distanceM: data.distanceM, durationS });
+          const combined =
+            routePlace.safety ? combineRouteSafety(routePlace.safety, exposure) : null;
+          const entry: RouteCardCacheEntry = {
+            placeId: String(routePlace.id),
+            originLat: parseFloat(fromLat),
+            originLng: parseFloat(fromLng),
+            distanceM: data.distanceM,
+            durationS,
+            coordinates: data.coordinates,
+            exposureSafety: exposure,
+            combinedSafety: combined,
+            ts: Date.now(),
+          };
+          setRoute({ coordinates: data.coordinates, distanceM: data.distanceM, durationS, safety: exposure });
+          setFrozenRouteSafety(combined);
+          setRouteCardCache(entry);
+          AsyncStorage.setItem(ROUTE_CARD_CACHE_KEY, JSON.stringify(entry)).catch(() => {});
           setRouteState('ready');
         } else {
           setRoute(null);
+          setFrozenRouteSafety(null);
           setRouteState('error');
         }
       } catch {
         if (!cancelled) {
           setRoute(null);
+          setFrozenRouteSafety(null);
           setRouteState('error');
         }
       } finally {
