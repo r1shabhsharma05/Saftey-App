@@ -39,6 +39,12 @@ export default function SafeMapScreen() {
   // A block-body callback returns undefined, so React 19 does not
   // mistake the assignment for a cleanup function.
   const containerRef = useRef<HTMLElement | null>(null);
+  // Round 8: the iframe element (postMessage target + message source
+  // check), the latest known seed (refined fixes land here), and the
+  // seed the currently painted URL was built with.
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const seedRef = useRef<{ lat: number; lng: number } | null>(null);
+  const paintedSeedRef = useRef<{ lat: number; lng: number } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -77,12 +83,22 @@ export default function SafeMapScreen() {
       // minutes on a slow GPS fix. fixAgeMs stamps how stale the
       // seed is, so the page never mistakes a cached fix for fresh.
       let fixAgeMs = -1;
-      const fast = await getFastFix();
+      // Round 8 (E4): take the refined background fix too — the seed
+      // must not stay frozen at setup time. The callback posts it to
+      // the iframe when one exists (and updates seedRef so the route
+      // fetch uses fresh coords); if no iframe exists yet, the onload
+      // handler below forwards the refined seed instead.
+      const fast = await getFastFix((fix) => {
+        seedRef.current = { lat: fix.latitude, lng: fix.longitude };
+        const frame = iframeRef.current;
+        frame?.contentWindow?.postMessage({ lat: fix.latitude, lng: fix.longitude }, '*');
+      });
       if (fast) {
         lat = fast.latitude;
         lng = fast.longitude;
         fixAgeMs = Date.now() - fast.timestamp;
       }
+      seedRef.current = { lat, lng };
 
       // The cache is a bare array — no location, no timestamp — so it
       // can be pins fetched somewhere else entirely (1 Dec retest:
@@ -93,12 +109,18 @@ export default function SafeMapScreen() {
       // farther out proves the cache belongs to another place. Drop
       // it and let the predict fetch below supply live pins for this
       // centre instead of drawing columns a hundred kilometres away.
-      const MAX_CACHE_DISTANCE_M = 20_000;
+      // Round 8: tightened to ~5 km — a genuine cache for this centre
+      // always has a NEAR pin, and a farther nearest is how the
+      // cache→predict handover flipped the nearest place between
+      // loads. Dropped pins paint lat/lng-only; the page's own
+      // predict-first chain + the parent predict fetch below supply
+      // live pins.
+      const MAX_CACHE_NEAREST_M = 5_000;
       if (places.length > 0) {
         const nearestM = Math.min(
           ...places.map((p) => calculateDistance(lat, lng, p.lat, p.lng))
         );
-        if (nearestM > MAX_CACHE_DISTANCE_M) places = [];
+        if (nearestM > MAX_CACHE_NEAREST_M) places = [];
       }
 
       if (cancelled) return;
@@ -112,6 +134,7 @@ export default function SafeMapScreen() {
       // Paint now with whatever we have (cached places or none) —
       // the predict fetch below must not hold the first paint hostage.
       setMapUrl(buildUrl(places));
+      paintedSeedRef.current = { lat, lng };
 
       // Always fetch the prediction behind the first paint. The
       // standalone page runs this same predict-first chain itself,
@@ -187,6 +210,17 @@ export default function SafeMapScreen() {
     const iframe = document.createElement('iframe');
     iframe.src = mapUrl;
     iframe.title = 'Safe map';
+    iframeRef.current = iframe;
+    // Round 8 (E4): if a refined fix landed before this iframe
+    // existed, forward it once the page is listening — the URL was
+    // built with the older seed.
+    iframe.onload = () => {
+      const seed = seedRef.current;
+      const painted = paintedSeedRef.current;
+      if (seed && painted && (seed.lat !== painted.lat || seed.lng !== painted.lng)) {
+        iframe.contentWindow?.postMessage({ lat: seed.lat, lng: seed.lng }, '*');
+      }
+    };
     // M-01: sandbox the map page — it renders URL-supplied data and
     // third-party map libraries, so a compromise there must not reach
     // the parent origin (web sessions live in sessionStorage on this
@@ -207,9 +241,56 @@ export default function SafeMapScreen() {
     iframe.onerror = () => setError('Could not load the map.');
     el.appendChild(iframe);
     return () => {
+      iframeRef.current = null;
       el.removeChild(iframe);
     };
   }, [mapUrl]);
+
+  // Round 8 (E2): the sandboxed iframe cannot fetch backend /route
+  // itself (Origin: null gets no ACAO), so it asks the parent for the
+  // route and the parent fetches with the app origin and posts the
+  // geometry back. Source-checked: only messages from our own iframe
+  // are answered. A failed parent fetch posts nothing — the iframe
+  // falls back to the straight line on its own timeout.
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      const frame = iframeRef.current;
+      if (!frame || e.source !== frame.contentWindow) return;
+      let d: unknown;
+      try {
+        d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+      } catch {
+        return;
+      }
+      const msg = d as { type?: unknown; place?: { lat?: unknown; lng?: unknown } };
+      if (!msg || msg.type !== 'route-request' || !msg.place) return;
+      const toLat = Number(msg.place.lat);
+      const toLng = Number(msg.place.lng);
+      const seed = seedRef.current;
+      if (!seed || !Number.isFinite(toLat) || !Number.isFinite(toLng)) return;
+      void (async () => {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15000);
+          const res = await fetch(
+            `${getBackendUrl()}/route?fromLat=${seed.lat}&fromLng=${seed.lng}&toLat=${toLat}&toLng=${toLng}`,
+            { signal: controller.signal }
+          );
+          clearTimeout(timer);
+          if (!res.ok) return;
+          const data: unknown = await res.json();
+          const coords = (data as { coordinates?: unknown })?.coordinates;
+          if (!Array.isArray(coords) || coords.length < 2) return;
+          frame.contentWindow?.postMessage({ type: 'route', coordinates: coords }, '*');
+        } catch {
+          // Parent fetch failed — the iframe falls back to the
+          // straight line on its own timeout. Nothing to post.
+        }
+      })();
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
 
   if (error) {
     return (

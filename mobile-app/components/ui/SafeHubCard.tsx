@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, Linking } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, Linking, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Theme, categoryMeta } from '../../constants/theme';
 import Card from './Card';
@@ -30,13 +30,19 @@ export default function SafeHubCard({ place, width = 148, ctaLabel = 'Get direct
   const meta = categoryMeta(place.category);
   const dist = place.distance ?? 0;
   const displayDist = dist > 1000 ? `${(dist / 1000).toFixed(1)} km` : `${Math.round(dist)} m`;
+  const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${place.lat},${place.lng}`;
+  const openDirections = () => Linking.openURL(directionsUrl);
 
   return (
+    // Round 8: on web the card is a real <a> (see RouteMap) — onPress
+    // undefined on web so no second window.open fires; native keeps
+    // the Linking handler.
     <TouchableOpacity
       activeOpacity={0.85}
-      onPress={() =>
-        Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${place.lat},${place.lng}`)
-      }
+      onPress={Platform.OS === 'web' ? undefined : openDirections}
+      {...(Platform.OS === 'web'
+        ? { href: directionsUrl, hrefAttrs: { target: '_blank', rel: 'noopener' } }
+        : {})}
     >
       <Card style={[styles.card, { width }]} borderRadius={20}>
         <View style={styles.header}>
@@ -52,9 +58,9 @@ export default function SafeHubCard({ place, width = 148, ctaLabel = 'Get direct
         <TouchableOpacity
           style={styles.cta}
           activeOpacity={0.7}
-          onPress={() =>
-            Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${place.lat},${place.lng}`)
-          }
+          // Web: no-op — the tap bubbles to the outer anchor, which
+          // navigates. Native keeps Linking.
+          onPress={Platform.OS === 'web' ? undefined : openDirections}
         >
           <Text style={styles.ctaText}>{ctaLabel}</Text>
         </TouchableOpacity>

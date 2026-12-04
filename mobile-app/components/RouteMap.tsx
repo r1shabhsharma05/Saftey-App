@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Theme } from '../constants/theme';
 import Card from './ui/Card';
@@ -17,6 +17,9 @@ interface Props {
   /** D15: combined place + route safety score for this destination. */
   safety?: SafetyScore;
   onOpenExternal: () => void;
+  /** Google Maps directions URL for this destination — the web
+   * anchor href (the card body is a real <a> on web, round 8). */
+  directionsUrl?: string;
 }
 
 // D14 — walking-route card for the nearest-best safe place. No map
@@ -33,13 +36,28 @@ export default function RouteMap({
   isBest,
   safety,
   onOpenExternal,
+  directionsUrl,
 }: Props) {
   // Whole-card tap: the card body itself had no press handler, so
   // tapping the route (not just the small button) did nothing. The
   // card's only action is opening directions; the button inside fires
   // the same action on its own area.
+  // Round 8: on web the card is a real <a> (RNW View renders an
+  // anchor when href is set), so the body IS a clickable element in
+  // the DOM and navigation no longer depends on window.open, which
+  // Chrome silently blocks without user activation. onPress is
+  // undefined on web so no second window.open fires; native keeps
+  // the Linking handler. The href/hrefAttrs ride a web-only spread:
+  // RN's types do not declare href, and a spread is not
+  // excess-property-checked.
   return (
-    <TouchableOpacity activeOpacity={0.85} onPress={onOpenExternal}>
+    <TouchableOpacity
+      activeOpacity={0.85}
+      onPress={Platform.OS === 'web' ? undefined : onOpenExternal}
+      {...(Platform.OS === 'web' && directionsUrl
+        ? { href: directionsUrl, hrefAttrs: { target: '_blank', rel: 'noopener' } }
+        : {})}
+    >
       <Card style={styles.card}>
         <View style={styles.header}>
           <View style={styles.titleBox}>
@@ -62,7 +80,11 @@ export default function RouteMap({
         <AppleButton
           title="Open in Google Maps"
           variant="tinted"
-          onPress={onOpenExternal}
+          // Web: onPress is required by AppleButton, so a no-op — the
+          // tap bubbles to the outer anchor, which navigates. (RNW
+          // never preventDefaults a plain click, so the anchor's
+          // default navigation still runs.) Native keeps Linking.
+          onPress={Platform.OS === 'web' ? () => {} : onOpenExternal}
           icon={<Ionicons name="map-outline" size={16} color={Theme.colors.primaryText} />}
         />
       </Card>

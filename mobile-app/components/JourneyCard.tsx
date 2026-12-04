@@ -169,7 +169,20 @@ export default function JourneyCard({
           </View>
         </View>
       ) : (
-        <View style={styles.idleBody}>
+        // Round 8: the whole idle card body starts the journey — the
+        // retest expects a body tap to start it, and only the small
+        // Start button did. The chips and the Start button keep their
+        // own handlers and win on their own areas (innermost pressable
+        // takes the tap), so a chip tap still only selects. Trade-off:
+        // a body tap now creates a backend journey + escalation timers
+        // exactly like Start — if a confirm step is wanted later,
+        // that is a follow-up, not this round.
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => selected && onStart(selected, etaMinutes)}
+          disabled={!selected || busy}
+        >
+          <View style={styles.idleBody}>
           <Text style={styles.pickerLabel}>Destination</Text>
           {options.length > 0 ? (
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipRow}>
@@ -214,7 +227,8 @@ export default function JourneyCard({
             disabled={!selected || busy}
             icon={<Ionicons name="navigate" size={16} color={Theme.colors.primaryText} />}
           />
-        </View>
+          </View>
+        </TouchableOpacity>
       )}
     </Card>
   );

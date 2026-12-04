@@ -804,7 +804,10 @@ This section is deliberately honest — a safety app must not oversell itself.
   old "vector never parses in the sandbox" note (30 Nov) was never
   isolated and predates the self-hosted vendor + current CSP
   (`worker-src 'self' blob:`), so the fallback — not a second raster
-  path — is the safety net. (2) First paint: `/vendor/*` now serves
+  path — is the safety net. (Superseded by round 8 below: the 4 Dec
+  retest showed vector never paints in the sandbox — ~8 s black, then
+  the raster fallback every time — so both views are raster-first now
+  and `vector-style.json` is deleted.) (2) First paint: `/vendor/*` now serves
   `Cache-Control: max-age=86400` (1 day, not immutable — filenames carry
   no hash, so version bumps propagate within a day), and the map iframe /
   WebView loads `/safe-map` directly instead of `/safe-map.html`, skipping
@@ -822,7 +825,50 @@ This section is deliberately honest — a safety app must not oversell itself.
   that immediately shows the route to the selected safe place in-app and
   frames the whole route on screen (Google-Maps-directions behaviour),
   per the owner's 4 Dec clarification. Free routes only — no billing, no
-  Google Maps JS API.
+  Google Maps JS API. **Round 8 (4 Dec):** the 4 Dec retest found the
+  home card bodies, outbound buttons, Start journey, MAP tab from home,
+  and map Navigate all failing, and diagnosed each. (1) Home cards: the
+  press handlers existed, but `TouchableOpacity` renders a plain `<div>`
+  on web — no clickable element in the DOM — and every outbound action
+  went through `Linking.openURL` → `window.open`, which Chrome silently
+  blocks without user activation. RouteMap, PoliceStationCard and
+  SafeHubCard are now real `<a target="_blank" rel="noopener">` anchors
+  on web (RNW renders an anchor when `href` is set), with `onPress`
+  undefined on web so no second `window.open` fires; native keeps the
+  `Linking` handler. The police Call button `preventDefault`s so its tap
+  does not also follow the outer anchor. (2) JourneyCard: the whole idle
+  card body now starts the journey, same flow as the Start button — a
+  body tap creates a backend journey + escalation timers exactly like
+  Start, so a confirm step, if wanted, is a follow-up. (3) Start journey:
+  `createJourney` now returns the server's `error` string and the banner
+  shows it (e.g. "refused the trip (Unauthorized)"), so the cause reads
+  directly off the screen; the client sends the Supabase session token
+  (`Authorization: Bearer`, `utils/apiAuth.ts`) — verified in code — so a
+  401 means the backend cannot verify tokens, most likely unset
+  `SUPABASE_URL`/`SUPABASE_ANON_KEY` on the backend Vercel project
+  (owner step: dashboard → safelife-backend → Settings → Environment
+  Variables → Production; the Vercel MCP is team-blocked with 403, so
+  this could not be confirmed from the VM). (4) Tabs: the cold-start
+  race — a first tap while the tab route is still a placeholder makes
+  both sync dispatches silent no-ops while `preventDefault` kills the
+  default press — gets one guarded 150 ms retry per listener, only when
+  the route is absent from the live routes; the success path is
+  untouched. (5) Map: Navigate always re-fetches the route for the
+  selected place and reframes on the fresh geometry (the old
+  `if (!state.route)` gate never fired), and a column tap pins the
+  selection so background refreshes cannot clobber it. The route is now
+  road-following in the embedded view: the sandboxed iframe's
+  `Origin: null` gets no CORS allowlist from the backend, so the parent
+  fetches `/route` with the app origin and postMessages the geometry
+  back (straight-line fallback only if the parent fetch fails). Both
+  views are raster-first — vector never painted in the sandbox, and the
+  vector watchdog, fallback and 3D-buildings layer are deleted with
+  `vector-style.json` itself; Esri's own labels are accepted, and
+  `maxzoom: 16` still caps deep zoom. "Find my location" logs the
+  geolocation error code, and the parent forwards its refined fix to the
+  iframe (the sandbox cannot hold a geolocation grant). The cache-pin
+  guard tightened from 20 km to ~5 km so foreign/stale cache pins no
+  longer paint first and flip the nearest place on the predict reload.
 - **Tests:** 11 new tests in `Backend/tests/placesPrediction.test.js`
   (mocked fetch only — no live Google call): ranking, tiebreaks, request
   shape, missing-key / API-error / invalid-coords reasons, route 200/400.

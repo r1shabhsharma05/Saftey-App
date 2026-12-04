@@ -79,6 +79,24 @@ export default function TabLayout() {
               const tabsKey = navigation.getState().key;
               parent.dispatchSync({ type: 'PRELOAD', payload: { name: 'map' }, target: tabsKey });
               parent.dispatchSync({ ...CommonActions.navigate('map'), target: tabsKey });
+              // Round 8: cold-start race — the first tap can land while
+              // 'map' is still a placeholder route, so both dispatches
+              // above are silent no-ops and preventDefault below kills
+              // the default press too. Only when the route is absent,
+              // retry once after 150 ms, by when the framework's
+              // ROUTE_NAMES_CHANGED has had a tick to land. Success
+              // path (route present) is untouched.
+              if (!navigation.getState().routes.some((r: { name: string }) => r.name === 'map')) {
+                setTimeout(() => {
+                  try {
+                    const retryKey = navigation.getState().key;
+                    parent.dispatchSync({ type: 'PRELOAD', payload: { name: 'map' }, target: retryKey });
+                    parent.dispatchSync({ ...CommonActions.navigate('map'), target: retryKey });
+                  } catch {
+                    // Still dead — same as today, no regression.
+                  }
+                }, 150);
+              }
               e.preventDefault();
             } catch {
               // Fall through: the default tab press runs.
@@ -122,6 +140,20 @@ export default function TabLayout() {
               const tabsKey = navigation.getState().key;
               parent.dispatchSync({ type: 'PRELOAD', payload: { name: 'explore' }, target: tabsKey });
               parent.dispatchSync({ ...CommonActions.navigate('explore'), target: tabsKey });
+              // Round 8: same cold-start race as MAP above — retry once
+              // after 150 ms, only when 'explore' is absent from the
+              // live routes. Success path untouched.
+              if (!navigation.getState().routes.some((r: { name: string }) => r.name === 'explore')) {
+                setTimeout(() => {
+                  try {
+                    const retryKey = navigation.getState().key;
+                    parent.dispatchSync({ type: 'PRELOAD', payload: { name: 'explore' }, target: retryKey });
+                    parent.dispatchSync({ ...CommonActions.navigate('explore'), target: retryKey });
+                  } catch {
+                    // Still dead — same as today, no regression.
+                  }
+                }, 150);
+              }
               e.preventDefault();
             } catch {
               // Fall through: the default tab press runs.

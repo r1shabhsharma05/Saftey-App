@@ -233,13 +233,16 @@
     // SecurityError there — an https URL is never same-origin
     // with an opaque origin — so init died before the map existed and
     // the 10 s watchdog reported a total failure. The default Blob-URL
-    // worker is same-opaque-origin, so it constructs fine, and the
-    // vector tiles parse off-thread from it — the embedded view now
-    // uses the same self-hosted vector style as the top level
-    // (vector-style.json, a CARTO dark-matter snapshot with the label
-    // paint raised for contrast). If the vector style ever fails to
-    // load in the sandbox, the watchdog below falls back to Esri
-    // raster instead of leaving a black map. No setWorkerUrl call.
+    // worker is same-opaque-origin, so it constructs fine. No
+    // setWorkerUrl call.
+    // Raster-first (round 8): the embedded view painted vector only
+    // after an ~8 s black wait — the vector tiles never reached
+    // loaded() inside the sandbox, and the watchdog fell back to Esri
+    // raster every time (4 Dec retest). The top-level view never had a
+    // measured vector paint either, so both views start on the Esri
+    // raster style, which is observed painting in ~1–2 s. The bright
+    // vector labels go with it — Esri raster carries its own labels;
+    // accept them, no new label layer. vector-style.json is deleted.
     var embedded = window.self !== window.top;
     // Esri raster basemap — keyless, dark theme, real tiles verified
     // to z16 only: z17+ returns the service's identical 2,521-byte
@@ -255,7 +258,7 @@
     };
     var map = new maplibregl.Map({
       container: 'map',
-      style: 'vector-style.json',
+      style: rasterStyle,
       center: [userLng, userLat],
       zoom: 15,
       pitch: 60,
@@ -265,22 +268,6 @@
       // Timing entries, so the next measurement can tell which leg
       // is slow instead of guessing from the total.
       collectResourceTiming: true
-    });
-    // Raster fallback: if the vector style never loads (worker still
-    // blocked in the sandbox, tiles failing), fall back to Esri raster
-    // once rather than leaving a black map. The flag keeps a failed
-    // raster load from looping back into itself.
-    var fellBackToRaster = false;
-    function useRasterFallback() {
-      if (fellBackToRaster) return;
-      fellBackToRaster = true;
-      try { map.setStyle(rasterStyle); } catch (e) { /* raster is best effort too */ }
-    }
-    var styleTimer = setTimeout(function () { if (!map.loaded()) useRasterFallback(); }, embedded ? 8000 : 12000);
-    map.on('load', function () { clearTimeout(styleTimer); });
-    map.on('error', function (e) {
-      if (fellBackToRaster || !e || !e.error) return;
-      if (/worker/i.test(String((e.error && e.error.message) || e.error))) useRasterFallback();
     });
     // Zoom + attribution at top-right: the bottom card spans the full width
     // at the bottom, so bottom-right controls rendered underneath it —
@@ -331,27 +318,15 @@
       document.getElementById('status').textContent = 'Map restored';
     });
 
-    // 3D buildings from the basemap's Protomaps source (best effort).
-    map.on('style.load', function () {
-      try {
-        map.addLayer({
-          id: '3d-buildings', source: 'protomaps', 'source-layer': 'buildings',
-          type: 'fill-extrusion', minzoom: 14,
-          paint: {
-            'fill-extrusion-color': '#1c2436',
-            'fill-extrusion-height': ['get', 'render_height'],
-            'fill-extrusion-base': 0,
-            'fill-extrusion-opacity': 0.9
-          }
-        }, 'building-top');
-      } catch (e) { /* basemap has no usable building source; deck columns still give 3D */ }
-    });
-
     var overlay = new deck.MapboxOverlay({ interleaved: true, layers: [] });
     map.addControl(overlay);
 
     var state = { places: [], nearest: null, route: null, showRoute: true, pulse: 0 };
     var fittedView = false; // fit-to-nearest runs once, on first places load
+    // Round 8: a column tap pins the user's selection — background
+    // refreshes must not re-select rank #1 or re-route (applyPlaces
+    // below honours this).
+    var userSelected = false;
 
     // Smoothness: the old code rebuilt EVERY deck layer 60×/s for the
     // pulsing dot, which janked low-end phones. Static layers (user dot,
@@ -375,7 +350,7 @@
         getElevation: function (d) { return d.category === 'police' ? 320 : 200; },
         getFillColor: function (d) { return CATEGORY_COLORS[d.category] || CATEGORY_COLORS.other; },
         radius: 55, elevationScale: 1, extruded: true, pickable: true,
-        onClick: function (info) { if (info.object) selectPlace(info.object); }
+        onClick: function (info) { if (info.object) { userSelected = true; selectPlace(info.object); } }
       }));
       // Place name labels — anchored ABOVE the column tops (column height +
       // 30 m) so the column never occludes the text: at ground level the
@@ -474,7 +449,17 @@
       document.getElementById('status').textContent = state.places.length + ' safe places nearby' + placesSourceLabel() + fixAgeLabel() + rejectedFixNote;
     }
 
+    // Round 8: the sandboxed iframe's Origin is null, so the backend
+    // sends no ACAO for its /route fetch and every embedded route
+    // fell back to a straight line. Embedded, the parent (map.web.tsx)
+    // fetches /route with the app origin and postMessages the geometry
+    // back (see the 'route' message below) — the iframe only ever
+    // fetches directly when it has a real origin (top-level view /
+    // native WebView). A parent that never answers still gets the
+    // straight-line fallback after 10 s, never a hang.
+    var pendingRoute = null; // { place, finish } awaiting the parent
     function loadRoute(place) {
+      if (embedded) return requestRouteFromParent(place);
       return fetchRoute(userLat, userLng, place.lat, place.lng)
         .then(function (route) {
           // OSRM snaps the route to roads, so it starts/ends away from the
@@ -491,6 +476,33 @@
           state.route = { geometry: { coordinates: [[userLng, userLat], [place.lng, place.lat]] } };
           staticDirty = true; renderLayers();
         });
+    }
+    function requestRouteFromParent(place) {
+      return new Promise(function (resolve) {
+        var req = { place: place, finish: null };
+        var done = false;
+        req.finish = function (coords) {
+          if (done) return; done = true;
+          if (pendingRoute === req) pendingRoute = null;
+          var c = coords.slice();
+          c.unshift([userLng, userLat]);
+          c.push([place.lng, place.lat]);
+          state.route = { geometry: { coordinates: c } };
+          staticDirty = true; renderLayers();
+          resolve();
+        };
+        pendingRoute = req;
+        setTimeout(function () {
+          if (done) return; done = true;
+          if (pendingRoute === req) {
+            pendingRoute = null;
+            state.route = { geometry: { coordinates: [[userLng, userLat], [place.lng, place.lat]] } };
+            staticDirty = true; renderLayers();
+          }
+          resolve();
+        }, 10000);
+        window.parent.postMessage(JSON.stringify({ type: 'route-request', place: { lat: place.lat, lng: place.lng } }), '*');
+      });
     }
 
     // Pulse animation for the user dot — a 100 ms tick is plenty for a
@@ -514,8 +526,10 @@
         return haversine(userLat, userLng, a.lat, a.lng) - haversine(userLat, userLng, b.lat, b.lng);
       });
       document.getElementById('loading').classList.add('hidden');
-      selectPlace(ranked[0]);
-      loadRoute(ranked[0]);
+      if (!userSelected) {
+        selectPlace(ranked[0]);
+        loadRoute(ranked[0]);
+      }
       renderLayers();
       // Google-Maps-like first view: glide the camera so the user and
       // the nearest options are all on screen at once — the closest
@@ -546,26 +560,29 @@
     // frames the whole route on screen. It is a plain button, not a
     // link: the old <a target="_blank"> never fired inside the
     // sandboxed iframe (sandbox="allow-scripts" has no allow-popups),
-    // so the tap did nothing at all. The route draws from the
-    // already-loaded geometry when present (straight-line endpoints
-    // while the real route is still fetching); loadRoute re-renders
-    // the line when it lands.
+    // so the tap did nothing at all.
+    // Round 8: always re-fetch for the SELECTED place (the old
+    // `if (!state.route)` gate never fired — the first load already
+    // set a route — so Navigate redrew the stale line), and the fit
+    // runs on the fresh geometry in loadRoute's .then(), straight
+    // line included.
     function showRouteToSelected() {
       var place = state.nearest;
       if (!place) return;
       state.showRoute = true;
       document.getElementById('routeBtn').textContent = 'Hide route';
-      var coords = state.route ? state.route.geometry.coordinates : null;
-      if (!state.route) loadRoute(place);
       staticDirty = true; renderLayers();
-      var pts = coords && coords.length >= 2 ? coords : [[userLng, userLat], [place.lng, place.lat]];
-      var lons = pts.map(function (p) { return p[0]; });
-      var lats = pts.map(function (p) { return p[1]; });
-      map.fitBounds(
-        [[Math.min.apply(null, lons), Math.min.apply(null, lats)],
-         [Math.max.apply(null, lons), Math.max.apply(null, lats)]],
-        { padding: 80, maxZoom: 16, duration: 800 }
-      );
+      loadRoute(place).then(function () {
+        var coords = state.route ? state.route.geometry.coordinates : null;
+        var pts = coords && coords.length >= 2 ? coords : [[userLng, userLat], [place.lng, place.lat]];
+        var lons = pts.map(function (p) { return p[0]; });
+        var lats = pts.map(function (p) { return p[1]; });
+        map.fitBounds(
+          [[Math.min.apply(null, lons), Math.min.apply(null, lats)],
+           [Math.max.apply(null, lons), Math.max.apply(null, lats)]],
+          { padding: 80, maxZoom: 16, duration: 800 }
+        );
+      });
     }
     document.getElementById('navBtn').addEventListener('click', showRouteToSelected);
 
@@ -584,9 +601,24 @@
       if (!e.origin || e.origin !== expectedOrigin) return;
       try {
         var d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+        // Round 8 (E2): parent-fetched route geometry. The parent
+        // fetches backend /route with the app origin and posts the
+        // coordinates back; validate shape like any untrusted input.
+        // Coordinates are GeoJSON [lng, lat].
+        if (d && d.type === 'route' && Array.isArray(d.coordinates) && d.coordinates.length >= 2) {
+          var routeValid = d.coordinates.every(function (c) {
+            return Array.isArray(c) && c.length >= 2 && validCoords(Number(c[1]), Number(c[0]));
+          });
+          if (routeValid && pendingRoute) {
+            var req = pendingRoute; pendingRoute = null;
+            req.finish(d.coordinates);
+          }
+          return;
+        }
         if (d && validCoords(Number(d.lat), Number(d.lng))) {
           userLat = Number(d.lat); userLng = Number(d.lng);
           map.flyTo({ center: [userLng, userLat], zoom: 15 });
+          staticDirty = true; renderLayers(); // move the user dot to the refined fix
           var places = validatePlaces(d.places);
           if (places) { placesSource = d.source === 'google-places' ? 'google-places' : 'unverified'; cachedAgeMs = null; applyPlaces(places); }
         }
@@ -664,8 +696,11 @@
           if (!manual && userMoved) return;
           setUserLocation(pos.coords.latitude, pos.coords.longitude);
         },
-        function () {
+        function (e) {
           locateBtn.classList.remove('maplibregl-ctrl-geolocate-waiting');
+          // Round 8: log the code (1 denied / 2 unavailable / 3
+          // timeout) — the toast alone cannot tell them apart.
+          if (typeof console !== 'undefined' && console.warn) console.warn('SafeMap geolocation error code:', e && e.code);
           if (manual) document.getElementById('status').textContent = 'Couldn’t get your location — keeping current view';
         },
         { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }

@@ -65,6 +65,10 @@ export interface JourneyCreateResult {
   success: boolean;
   journey: Journey | null;
   viewUrl: string | null;
+  /** Round 8: the server's refusal reason, when it gave one — the
+   * banner shows it so the next retest reads the cause directly
+   * instead of needing a Network-tab session. */
+  error?: string;
   /** D17: the overdue-escalate timer job, honestly queued or not. */
   scheduled?: { kind: string; delaySeconds: number; queued: boolean; reason?: string }[];
 }
@@ -152,12 +156,13 @@ export const createJourney = async (
     ...(input.route ? { route: input.route } : {}),
   });
   if (!reached || !data || typeof data !== 'object') return notReached;
-  const d = data as { success?: boolean; journey?: unknown; viewUrl?: unknown; scheduled?: JourneyCreateResult['scheduled'] };
+  const d = data as { success?: boolean; journey?: unknown; viewUrl?: unknown; scheduled?: JourneyCreateResult['scheduled']; error?: unknown };
   return {
     reached: true,
     success: !!d.success,
     journey: isValidJourney(d.journey) ? d.journey : null,
     viewUrl: typeof d.viewUrl === 'string' ? d.viewUrl : null,
+    error: typeof d.error === 'string' ? d.error : undefined,
     scheduled: Array.isArray(d.scheduled) ? d.scheduled : undefined,
   };
 };

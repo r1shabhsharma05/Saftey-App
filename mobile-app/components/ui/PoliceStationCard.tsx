@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, Linking } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, Linking, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Theme } from '../../constants/theme';
 import Card from './Card';
@@ -24,15 +24,24 @@ export default function PoliceStationCard({ name, phone, distanceLabel, directio
   // implausible dials the 100 emergency number instead, and the
   // separators are stripped from the tel: URI itself.
   const dialNumber = sanitizePhone(phone, '100');
-  const openDirections = () =>
-    Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`);
+  const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`;
+  const openDirections = () => Linking.openURL(directionsUrl);
 
   // Whole-card tap: the row body itself had no press handler, so
   // tapping the station (not just the small Go button) did nothing.
   // The row's primary action is directions; Call keeps its own
   // button inside and wins on its area.
+  // Round 8: on web the row is a real <a> (see RouteMap) — onPress
+  // undefined on web so no second window.open fires; native keeps
+  // the Linking handler.
   return (
-    <TouchableOpacity activeOpacity={0.85} onPress={openDirections}>
+    <TouchableOpacity
+      activeOpacity={0.85}
+      onPress={Platform.OS === 'web' ? undefined : openDirections}
+      {...(Platform.OS === 'web'
+        ? { href: directionsUrl, hrefAttrs: { target: '_blank', rel: 'noopener' } }
+        : {})}
+    >
       <Card style={styles.card}>
         <View style={styles.header}>
           <Text style={styles.name} numberOfLines={1}>
@@ -50,14 +59,28 @@ export default function PoliceStationCard({ name, phone, distanceLabel, directio
           <TouchableOpacity
             style={styles.callBtn}
             activeOpacity={0.7}
-            onPress={() => Linking.openURL(`tel:${dialNumber.replace(/[\s\-()]/g, '')}`)}
+            onPress={(e) => {
+              // Web: the outer row is now a real <a> — a tap here must
+              // not also follow it to Google Maps. preventDefault
+              // cancels the anchor navigation; tel: still fires via
+              // Linking. (On native the event has no preventDefault,
+              // hence the guard.)
+              (e as unknown as { preventDefault?: () => void })?.preventDefault?.();
+              Linking.openURL(`tel:${dialNumber.replace(/[\s\-()]/g, '')}`);
+            }}
           >
             <Ionicons name="call" size={15} color={Theme.colors.onSurface} />
             <Text style={styles.callText}>
               {dialNumber === '100' ? '100 · Emergency' : dialNumber}
             </Text>
           </TouchableOpacity>
-          <TouchableOpacity style={styles.navBtn} activeOpacity={0.8} onPress={openDirections}>
+          <TouchableOpacity
+            style={styles.navBtn}
+            activeOpacity={0.8}
+            // Web: no-op — the tap bubbles to the outer anchor, which
+            // navigates. Native keeps Linking.
+            onPress={Platform.OS === 'web' ? undefined : openDirections}
+          >
             <Ionicons name="navigate" size={13} color="#FFFFFF" />
             <Text style={styles.navText}>Go</Text>
           </TouchableOpacity>

@@ -1125,7 +1125,7 @@ export default function TacticalDashboard() {
         return;
       }
       if (!result.success || !result.journey) {
-        showBanner('error', 'Journey could not be started — SafeLife refused the trip. Check the destination and try again.');
+        showBanner('error', `Journey could not be started — SafeLife refused the trip${result.error ? ` (${result.error})` : ''}. Check the destination and try again.`);
         return;
       }
       setJourney(result.journey);
@@ -2203,6 +2203,7 @@ export default function TacticalDashboard() {
                   destinationName={routePlace.name}
                   isBest
                   safety={routeSafety ?? undefined}
+                  directionsUrl={`https://www.google.com/maps/dir/?api=1&destination=${routePlace.lat},${routePlace.lng}`}
                   onOpenExternal={() =>
                     Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${routePlace.lat},${routePlace.lng}`)
                   }
