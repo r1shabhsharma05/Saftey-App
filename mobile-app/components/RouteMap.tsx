@@ -65,7 +65,7 @@ export default function RouteMap({
               {destinationName}
             </Text>
             <Text style={styles.meta}>
-              {formatRouteDistance(distanceM)} · {formatDuration(durationS)} walk
+              {formatRouteDistance(distanceM)} by road · {formatDuration(durationS)} walk
             </Text>
           </View>
           {isBest && (

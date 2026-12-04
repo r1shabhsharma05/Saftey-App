@@ -82,6 +82,58 @@ const BACKEND_URL = getBackendUrl();
 // one row, one key, so home and profile never show different names.
 const PROFILE_CACHE_KEY = 'cachedProfile';
 
+// Round 9 (defect 3): Google Places predict is the single source of
+// truth for every home surface; the Overpass chain stays only as the
+// fallback. The stamped cache is what keeps predict inside its daily
+// quota (~100/day per method, ~25 full predictions/day, backend N-03
+// grid cache 5 min): a fresh entry for this fix is reused, so predict
+// is bought at most once per 5 min per fix, never on every load.
+const SAFE_PLACES_CACHE_TTL_MS = 5 * 60 * 1000;
+const SAFE_PLACES_CACHE_MAX_DIST_M = 5_000; // ~5 km — same guard as map.web.tsx:118-123
+
+// A place is a directions target only when it has a real name: the
+// Overpass fallback names an unnamed element after its category
+// ("POLICE"), and Google directions labels bare coordinates with the
+// nearest named POI instead (round-9 retest: an unnamed OSM police
+// node opened as "Axis Bank ATM"). Predict places always carry a
+// Google-verified name, so they pass.
+const isNamedPlace = (p: any): boolean => {
+  const name = typeof p?.name === 'string' ? p.name.trim() : '';
+  if (!name) return false;
+  return name.toUpperCase() !== String(p?.category || '').toUpperCase();
+};
+
+// The cache entry is stamped {lat, lng, ts, places}. A bare array is
+// the pre-round-9 shape (accepted for instant load, never trusted for
+// freshness); anything else unparseable is dropped, never trusted.
+const parseSafePlacesCache = (
+  raw: string | null,
+): { lat: number; lng: number; ts: number; places: any[] } | any[] | null => {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed;
+    if (parsed && Array.isArray(parsed.places)) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+};
+
+// Fresh = written < 5 min ago within 5 km of this fix. A moved or
+// aged entry is dropped, same rule everywhere (see map.web.tsx).
+const cacheEntryIsFreshFor = (
+  entry: { lat: number; lng: number; ts: number; places: any[] },
+  lat: string,
+  lng: string,
+): boolean =>
+  Number.isFinite(entry.lat) &&
+  Number.isFinite(entry.lng) &&
+  Number.isFinite(entry.ts) &&
+  Date.now() - entry.ts < SAFE_PLACES_CACHE_TTL_MS &&
+  calculateDistance(entry.lat, entry.lng, parseFloat(lat), parseFloat(lng)) <=
+    SAFE_PLACES_CACHE_MAX_DIST_M;
+
 export default function TacticalDashboard() {
   const router = useRouter();
   // WHY: the queued router.push can sit behind a still-pending cold-start
@@ -319,8 +371,18 @@ export default function TacticalDashboard() {
         try {
           const offlineCache = await AsyncStorage.getItem('safePlacesCache');
           if (offlineCache) {
-            const parsedCache = JSON.parse(offlineCache);
-            if (Array.isArray(parsedCache)) updateCachedPlaces(parsedCache);
+            // Round 9: a stamped entry older than the 5-min TTL never
+            // seeds the home (the fetch below replaces it). A bare
+            // array is the pre-round-9 shape — accepted for instant
+            // load only, it carries no stamp to check.
+            const parsedCache = parseSafePlacesCache(offlineCache);
+            if (parsedCache) {
+              const places = Array.isArray(parsedCache) ? parsedCache : parsedCache.places;
+              const fresh =
+                Array.isArray(parsedCache) ||
+                Date.now() - parsedCache.ts < SAFE_PLACES_CACHE_TTL_MS;
+              if (places.length > 0 && fresh) updateCachedPlaces(places);
+            }
           }
         } catch {
           /* cache is best-effort */
@@ -661,6 +723,89 @@ export default function TacticalDashboard() {
     await startLocationWatch();
   };
 
+  // Round 9 (defect 3): predict-first. One GET returns up to 20
+  // Google places already annotated with distanceKm/walkMinutes from
+  // this exact fix. A non-OK status (429 budget-exhausted included),
+  // an empty list, or a transport failure returns null — the caller
+  // falls through to the Overpass chain, never an error screen.
+  const fetchPredictPlaces = async (lat: string, lng: string): Promise<any[] | null> => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      const response = await fetch(`${BACKEND_URL}/safe-places/predict?lat=${lat}&lng=${lng}`, {
+        headers: await getAuthHeaders(),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!response.ok) return null;
+      const data = await response.json().catch(() => null);
+      if (!data || !Array.isArray(data.places) || data.places.length === 0) return null;
+      return data.places
+        .filter((p: any) => p && Number.isFinite(p.lat) && Number.isFinite(p.lng))
+        .map((p: any) => {
+          // Predict categories are police/hospital/other only (fire
+          // stations and pharmacies ride as 'other'); the home shape
+          // keeps the same fields the Overpass path already sets, so
+          // rankSafePlaces, the police rows, hub list and JourneyCard
+          // chips keep working unchanged. Google returns no phone —
+          // police rows dial 100 via sanitizePhone, never a guessed
+          // number.
+          const category = p.category === 'police' ? 'police' : p.category === 'hospital' ? 'hospital' : 'other';
+          return withSafety({
+            id: typeof p.id === 'string' ? p.id : `${p.lat},${p.lng}`,
+            lat: p.lat,
+            lng: p.lng,
+            name:
+              typeof p.name === 'string' && p.name.trim()
+                ? p.name
+                : category === 'police'
+                  ? 'Police Station'
+                  : category === 'hospital'
+                    ? 'Hospital'
+                    : 'Safe place',
+            phone: undefined,
+            category,
+            type: typeof p.type === 'string' ? p.type : undefined,
+            distanceKm:
+              typeof p.distanceKm === 'number' && Number.isFinite(p.distanceKm) ? p.distanceKm : null,
+            walkMinutes: typeof p.walkMinutes === 'number' ? p.walkMinutes : null,
+            openNow: typeof p.openNow === 'boolean' ? p.openNow : null,
+            source: 'google-places',
+          });
+        });
+    } catch {
+      return null;
+    }
+  };
+
+  // One landing spot for a successful places fetch (either source):
+  // state + stamped cache + the "Nearest:" station name. An empty
+  // list never overwrites the cache — a failed lookup must not evict
+  // good pins. `restamp` is false only when reusing a fresh stamped
+  // entry: re-stamping on reuse would slide the TTL forward forever
+  // and the cache would never age.
+  const commitSafePlaces = (places: any[], lat: string, lng: string, restamp = true) => {
+    updateCachedPlaces(places);
+    setSafePlacesState(places.length > 0 ? 'ready' : 'empty');
+    if (places.length > 0 && restamp) {
+      AsyncStorage.setItem(
+        'safePlacesCache',
+        JSON.stringify({ lat: parseFloat(lat), lng: parseFloat(lng), ts: Date.now(), places }),
+      ).catch(() => {});
+    }
+    const rankedAll = rankSafePlaces(places, parseFloat(lat), parseFloat(lng));
+    const namedPolice = rankedAll.filter((p) => p.category === 'police' && isNamedPlace(p));
+    if (namedPolice.length > 0) {
+      setNearestStation(namedPolice[0].name || 'Police Station Nearby');
+    } else if (rankedAll.length > 0 && isNamedPlace(rankedAll[0])) {
+      setNearestStation(rankedAll[0].name || 'Safe Zone Nearby');
+    } else if (rankedAll.length > 0) {
+      setNearestStation('Police Station Nearby');
+    } else {
+      setNearestStation('No station found nearby');
+    }
+  };
+
   const fetchSafePlacesCache = async (lat: string, lng: string, force = false) => {
     const now = Date.now();
 
@@ -671,6 +816,39 @@ export default function TacticalDashboard() {
 
     lastFetchTime.current = now;
     setSafePlacesState('loading');
+
+    // Quota guard: a fresh stamped entry for this fix is reused — no
+    // network, no predict spend. `force` (Retry) still re-buys on
+    // user demand.
+    if (!force) {
+      try {
+        const cached = parseSafePlacesCache(await AsyncStorage.getItem('safePlacesCache'));
+        if (
+          cached &&
+          !Array.isArray(cached) &&
+          cacheEntryIsFreshFor(cached, lat, lng) &&
+          cached.places.length > 0
+        ) {
+          commitSafePlaces(cached.places, lat, lng, false);
+          return;
+        }
+      } catch {
+        /* fall through to the network */
+      }
+    }
+
+    // Predict-first: Google is the single source of truth for every
+    // home surface. Police rows come from this list filtered
+    // category==='police' — never from a separate OSM query.
+    try {
+      const predicted = await fetchPredictPlaces(lat, lng);
+      if (predicted && predicted.length > 0) {
+        commitSafePlaces(predicted, lat, lng);
+        return;
+      }
+    } catch {
+      /* predict down — fall through to the Overpass chain */
+    }
 
     try {
       const query = `[out:json];(nwr["amenity"="police"](around:20000,${lat},${lng});nwr["amenity"~"hospital|clinic|mall|cafe|bank|pharmacy|university|college"](around:10000,${lat},${lng});nwr["tourism"~"hostel|hotel"](around:10000,${lat},${lng});nwr["shop"~"mall|supermarket|department_store"](around:10000,${lat},${lng}););out center;`;
@@ -741,26 +919,18 @@ export default function TacticalDashboard() {
             category,
             distanceKm,
             openNow,
+            // Round 9: provenance — renderers tell a predict
+            // straight-line distance from an Overpass one by the
+            // source, and the police-row guard trusts only named
+            // places or Google-verified ones.
+            source: 'overpass',
             safety: isValidSafety(el.safety) ? el.safety : undefined,
           });
         }).filter((p: any) => p.lat && p.lng);
 
-        updateCachedPlaces(parsedPlaces);
-        setSafePlacesState(parsedPlaces.length > 0 ? 'ready' : 'empty');
-        AsyncStorage.setItem('safePlacesCache', JSON.stringify(parsedPlaces));
-
-        // Nearest by actual distance from the user. Overpass returns
-        // elements in arbitrary order, so taking [0] named farther
-        // stations "nearest" in the SOS Telegram message.
-        const rankedAll = rankSafePlaces(parsedPlaces, parseFloat(lat), parseFloat(lng));
-        const rankedPolice = rankedAll.filter((p) => p.category === 'police');
-        if (rankedPolice.length > 0) {
-          setNearestStation(rankedPolice[0].name || 'Police Station Nearby');
-        } else if (rankedAll.length > 0) {
-          setNearestStation(rankedAll[0].name || 'Safe Zone Nearby');
-        } else {
-          setNearestStation('No station found nearby');
-        }
+        // One landing spot for both sources (see commitSafePlaces):
+        // state + stamped cache + the "Nearest:" station name.
+        commitSafePlaces(parsedPlaces, lat, lng);
       } else {
         setSafePlacesState('empty');
         setNearestStation('No station found nearby');
@@ -1785,10 +1955,13 @@ export default function TacticalDashboard() {
     }
   };
 
+  // Round 9 (defect 3): an unnamed OSM police node never becomes a
+  // row — and therefore never a directions target. Predict rows are
+  // Google-verified names, so they always pass isNamedPlace.
   const policeStations =
     lat !== 'Loading...'
       ? rankSafePlaces(
-          cachedSafePlaces.filter((p) => p.category === 'police'),
+          cachedSafePlaces.filter((p) => p.category === 'police' && isNamedPlace(p)),
           parseFloat(lat),
           parseFloat(lng)
         ).slice(0, 5)
@@ -2241,8 +2414,25 @@ export default function TacticalDashboard() {
             policeStations.map((station: any, idx: number) => {
               const bearing = calculateBearing(parseFloat(lat), parseFloat(lng), station.lat, station.lng);
               const direction = getCardinalDirection(bearing);
-              const distMeters = Math.round(station.distance || 0);
-              const displayDist = distMeters > 1000 ? `${(distMeters / 1000).toFixed(1)}km` : `${distMeters}m`;
+              // One labelled distance per surface: the fetch-time
+              // straight-line distanceKm (predict or Overpass alike)
+              // — never the per-render live haversine, which drifted
+              // 419 → 429 m as GPS settled, and never mixed with the
+              // route card's road distance. The "straight-line" label
+              // rides in PoliceStationCard.
+              const distKm =
+                typeof station.distanceKm === 'number' && Number.isFinite(station.distanceKm)
+                  ? station.distanceKm
+                  : null;
+              const displayDist =
+                distKm !== null
+                  ? distKm >= 1
+                    ? `${distKm.toFixed(1)} km`
+                    : `${Math.round(distKm * 1000)} m`
+                  : (() => {
+                      const m = Math.round(station.distance || 0);
+                      return m > 1000 ? `${(m / 1000).toFixed(1)} km` : `${m} m`;
+                    })();
               return (
                 <PoliceStationCard
                   key={`${station.id}-${idx}`}

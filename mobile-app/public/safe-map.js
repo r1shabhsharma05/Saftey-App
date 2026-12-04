@@ -350,6 +350,12 @@
         getElevation: function (d) { return d.category === 'police' ? 320 : 200; },
         getFillColor: function (d) { return CATEGORY_COLORS[d.category] || CATEGORY_COLORS.other; },
         radius: 55, elevationScale: 1, extruded: true, pickable: true,
+        // Round 9 (H1): elevated geometry failed the depth test
+        // against the raster ground plane, so columns vanished once
+        // tiles painted while z=0 layers stayed visible. No MapLibre
+        // 3D is left to depth-test against (buildings layer deleted),
+        // so draw in deck order, always above the raster.
+        parameters: { depthTest: false },
         onClick: function (info) { if (info.object) { userSelected = true; selectPlace(info.object); } }
       }));
       // Place name labels — anchored ABOVE the column tops (column height +
@@ -361,6 +367,9 @@
         getText: function (d) { return d.name; },
         getSize: 13, getColor: [244, 246, 251], getPixelOffset: [0, -10],
         fontFamily: 'system-ui, sans-serif', characterSet: 'auto', pickable: false,
+        // Round 9 (H1): same depth-test failure as the columns — the
+        // labels sit above the column tops, so they need the same fix.
+        parameters: { depthTest: false },
         // Dense centre: names print over each other — hide the
         // overlapped ones instead of stacking them. collisionEnabled
         // alone is inert: it only takes effect with the extension
@@ -456,8 +465,9 @@
     // back (see the 'route' message below) — the iframe only ever
     // fetches directly when it has a real origin (top-level view /
     // native WebView). A parent that never answers still gets the
-    // straight-line fallback after 10 s, never a hang.
-    var pendingRoute = null; // { place, finish } awaiting the parent
+    // straight-line fallback after 30 s + one retry, never a hang.
+    var pendingRoute = null; // { place, id, finish, retry, timer } awaiting the parent
+    var routeReqSeq = 0; // Round 9: request ids, so a late/superseded answer is dropped, not applied
     function loadRoute(place) {
       if (embedded) return requestRouteFromParent(place);
       return fetchRoute(userLat, userLng, place.lat, place.lng)
@@ -479,29 +489,54 @@
     }
     function requestRouteFromParent(place) {
       return new Promise(function (resolve) {
-        var req = { place: place, finish: null };
         var done = false;
-        req.finish = function (coords) {
+        var attempts = 0;
+        function fallback(reason) {
           if (done) return; done = true;
-          if (pendingRoute === req) pendingRoute = null;
-          var c = coords.slice();
-          c.unshift([userLng, userLat]);
-          c.push([place.lng, place.lat]);
-          state.route = { geometry: { coordinates: c } };
+          // TEMP-DIAG round 9: remove after the retest proves the route mechanism.
+          if (typeof console !== 'undefined' && console.warn) console.warn('SafeMap route fallback: straight line, reason:', reason);
+          state.route = { geometry: { coordinates: [[userLng, userLat], [place.lng, place.lat]] } };
           staticDirty = true; renderLayers();
           resolve();
-        };
-        pendingRoute = req;
-        setTimeout(function () {
-          if (done) return; done = true;
-          if (pendingRoute === req) {
-            pendingRoute = null;
-            state.route = { geometry: { coordinates: [[userLng, userLat], [place.lng, place.lat]] } };
+        }
+        function attempt() {
+          if (done) return;
+          attempts += 1;
+          var id = ++routeReqSeq;
+          var req = { place: place, id: id, finish: null, retry: null, timer: null };
+          req.finish = function (coords) {
+            if (done) return; done = true;
+            clearTimeout(req.timer);
+            if (pendingRoute === req) pendingRoute = null;
+            var c = coords.slice();
+            c.unshift([userLng, userLat]);
+            c.push([place.lng, place.lat]);
+            state.route = { geometry: { coordinates: c } };
             staticDirty = true; renderLayers();
-          }
-          resolve();
-        }, 10000);
-        window.parent.postMessage(JSON.stringify({ type: 'route-request', place: { lat: place.lat, lng: place.lng } }), '*');
+            resolve();
+          };
+          // TEMP-DIAG round 9: a timeout or a parent route-error
+          // retries once immediately instead of waiting out the timer.
+          req.retry = function (reason) {
+            if (done) return;
+            clearTimeout(req.timer);
+            if (pendingRoute !== req) { done = true; resolve(); return; } // superseded: a newer request owns the route now
+            pendingRoute = null;
+            if (attempts < 2) {
+              if (typeof console !== 'undefined' && console.warn) console.warn('SafeMap route retry, id:', id, 'reason:', reason);
+              attempt();
+            } else {
+              fallback(reason);
+            }
+          };
+          // Round 9: 30 s, not 10 — the parent allows its fetch 15 s
+          // plus a cold Render start, so a 10 s timer fired before
+          // the answer could land and the late answer was dropped.
+          req.timer = setTimeout(function () { req.retry('timeout after 30s'); }, 30000);
+          pendingRoute = req;
+          window.parent.postMessage(JSON.stringify({ type: 'route-request', id: id, place: { lat: place.lat, lng: place.lng } }), '*');
+        }
+        attempt();
       });
     }
 
@@ -513,6 +548,8 @@
       renderLayers();
     }, 100);
 
+    // Returns the loadRoute promise when it routes (so a caller can
+    // refit on the fresh geometry), else null.
     function applyPlaces(places) {
       state.places = places;
       staticDirty = true;
@@ -520,15 +557,16 @@
         document.getElementById('status').textContent = 'No safe places found nearby';
         document.getElementById('loading').classList.add('hidden');
         renderLayers();
-        return;
+        return null;
       }
       var ranked = places.slice().sort(function (a, b) {
         return haversine(userLat, userLng, a.lat, a.lng) - haversine(userLat, userLng, b.lat, b.lng);
       });
       document.getElementById('loading').classList.add('hidden');
+      var routed = null;
       if (!userSelected) {
         selectPlace(ranked[0]);
-        loadRoute(ranked[0]);
+        routed = loadRoute(ranked[0]);
       }
       renderLayers();
       // Google-Maps-like first view: glide the camera so the user and
@@ -547,6 +585,7 @@
           { padding: 60, maxZoom: 15, duration: 1200 }
         );
       }
+      return routed;
     }
 
     document.getElementById('routeBtn').addEventListener('click', function () {
@@ -566,23 +605,24 @@
     // set a route — so Navigate redrew the stale line), and the fit
     // runs on the fresh geometry in loadRoute's .then(), straight
     // line included.
+    function fitToRoute(place) {
+      var coords = state.route ? state.route.geometry.coordinates : null;
+      var pts = coords && coords.length >= 2 ? coords : [[userLng, userLat], [place.lng, place.lat]];
+      var lons = pts.map(function (p) { return p[0]; });
+      var lats = pts.map(function (p) { return p[1]; });
+      map.fitBounds(
+        [[Math.min.apply(null, lons), Math.min.apply(null, lats)],
+         [Math.max.apply(null, lons), Math.max.apply(null, lats)]],
+        { padding: 80, maxZoom: 16, duration: 800 }
+      );
+    }
     function showRouteToSelected() {
       var place = state.nearest;
       if (!place) return;
       state.showRoute = true;
       document.getElementById('routeBtn').textContent = 'Hide route';
       staticDirty = true; renderLayers();
-      loadRoute(place).then(function () {
-        var coords = state.route ? state.route.geometry.coordinates : null;
-        var pts = coords && coords.length >= 2 ? coords : [[userLng, userLat], [place.lng, place.lat]];
-        var lons = pts.map(function (p) { return p[0]; });
-        var lats = pts.map(function (p) { return p[1]; });
-        map.fitBounds(
-          [[Math.min.apply(null, lons), Math.min.apply(null, lats)],
-           [Math.max.apply(null, lons), Math.max.apply(null, lats)]],
-          { padding: 80, maxZoom: 16, duration: 800 }
-        );
-      });
+      loadRoute(place).then(function () { fitToRoute(place); });
     }
     document.getElementById('navBtn').addEventListener('click', showRouteToSelected);
 
@@ -604,15 +644,27 @@
         // Round 8 (E2): parent-fetched route geometry. The parent
         // fetches backend /route with the app origin and posts the
         // coordinates back; validate shape like any untrusted input.
-        // Coordinates are GeoJSON [lng, lat].
+        // Coordinates are GeoJSON [lng, lat]. Round 9: the reply
+        // carries the request id — an answer whose id is not the
+        // current pendingRoute is stale/superseded and is dropped.
         if (d && d.type === 'route' && Array.isArray(d.coordinates) && d.coordinates.length >= 2) {
           var routeValid = d.coordinates.every(function (c) {
             return Array.isArray(c) && c.length >= 2 && validCoords(Number(c[1]), Number(c[0]));
           });
-          if (routeValid && pendingRoute) {
+          if (routeValid && pendingRoute && d.id === pendingRoute.id) {
             var req = pendingRoute; pendingRoute = null;
             req.finish(d.coordinates);
+          } else if (pendingRoute) {
+            // TEMP-DIAG round 9: remove after the retest proves the route mechanism.
+            if (typeof console !== 'undefined' && console.warn) console.warn('SafeMap route answer dropped: stale id', d.id, 'current:', pendingRoute.id);
           }
+          return;
+        }
+        // Round 9: the parent posts its fetch failure instead of
+        // staying silent, so the iframe retries at once rather than
+        // waiting out the 30 s timer.
+        if (d && d.type === 'route-error' && pendingRoute && d.id === pendingRoute.id) {
+          pendingRoute.retry('parent route fetch failed');
           return;
         }
         if (d && validCoords(Number(d.lat), Number(d.lng))) {
@@ -620,7 +672,24 @@
           map.flyTo({ center: [userLng, userLat], zoom: 15 });
           staticDirty = true; renderLayers(); // move the user dot to the refined fix
           var places = validatePlaces(d.places);
-          if (places) { placesSource = d.source === 'google-places' ? 'google-places' : 'unverified'; cachedAgeMs = null; applyPlaces(places); }
+          if (places) {
+            placesSource = d.source === 'google-places' ? 'google-places' : 'unverified'; cachedAgeMs = null;
+            var routed = applyPlaces(places);
+            // Round 9: a refined fix that moves the dot must move the
+            // pins AND the route — re-route to the (possibly new)
+            // nearest and refit, so the camera frames the route from
+            // the new position. applyPlaces already routed when
+            // nothing is selected; this covers the user-selected case
+            // and re-frames either way. A lat/lng-only message (no
+            // places) moves the dot only — the parent follows with a
+            // places re-seed, and routing to stale-city pins would
+            // draw a bogus cross-country line.
+            if (state.nearest) {
+              var place = state.nearest;
+              var rp = routed || loadRoute(place);
+              if (rp && rp.then) rp.then(function () { fitToRoute(place); });
+            }
+          }
         }
       } catch (err) { /* ignore malformed messages */ }
     });

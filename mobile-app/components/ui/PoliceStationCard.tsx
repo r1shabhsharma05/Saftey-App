@@ -24,8 +24,18 @@ export default function PoliceStationCard({ name, phone, distanceLabel, directio
   // implausible dials the 100 emergency number instead, and the
   // separators are stripped from the tel: URI itself.
   const dialNumber = sanitizePhone(phone, '100');
+  // Round 9 (defect 3): an unnamed OSM police node ("POLICE") is
+  // never a directions target — Google labels bare coordinates with
+  // the nearest named POI instead (retest: "Axis Bank ATM"). The row
+  // still renders and Call still works; only the directions affordance
+  // is withheld until the place has a real name. Predict rows always
+  // carry a Google-verified name, so they are unaffected. This is
+  // defence-in-depth: home already filters unnamed rows out.
+  const isNamedTarget = name.trim().toUpperCase() !== 'POLICE';
   const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`;
-  const openDirections = () => Linking.openURL(directionsUrl);
+  const openDirections = () => {
+    if (isNamedTarget) Linking.openURL(directionsUrl);
+  };
 
   // Whole-card tap: the row body itself had no press handler, so
   // tapping the station (not just the small Go button) did nothing.
@@ -37,8 +47,8 @@ export default function PoliceStationCard({ name, phone, distanceLabel, directio
   return (
     <TouchableOpacity
       activeOpacity={0.85}
-      onPress={Platform.OS === 'web' ? undefined : openDirections}
-      {...(Platform.OS === 'web'
+      onPress={isNamedTarget && Platform.OS !== 'web' ? openDirections : undefined}
+      {...(isNamedTarget && Platform.OS === 'web'
         ? { href: directionsUrl, hrefAttrs: { target: '_blank', rel: 'noopener' } }
         : {})}
     >
@@ -52,6 +62,9 @@ export default function PoliceStationCard({ name, phone, distanceLabel, directio
             <Ionicons name="compass" size={12} color={Theme.colors.success} />
             <Text style={styles.distText}>
               {distanceLabel} {direction}
+              {/* Round 9: the straight-line qualifier — this number is
+                  never the route card's road distance. */}
+              <Text style={styles.straightLine}> · straight-line</Text>
             </Text>
           </View>
         </View>
@@ -74,16 +87,18 @@ export default function PoliceStationCard({ name, phone, distanceLabel, directio
               {dialNumber === '100' ? '100 · Emergency' : dialNumber}
             </Text>
           </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.navBtn}
-            activeOpacity={0.8}
-            // Web: no-op — the tap bubbles to the outer anchor, which
-            // navigates. Native keeps Linking.
-            onPress={Platform.OS === 'web' ? undefined : openDirections}
-          >
-            <Ionicons name="navigate" size={13} color="#FFFFFF" />
-            <Text style={styles.navText}>Go</Text>
-          </TouchableOpacity>
+          {isNamedTarget && (
+            <TouchableOpacity
+              style={styles.navBtn}
+              activeOpacity={0.8}
+              // Web: no-op — the tap bubbles to the outer anchor, which
+              // navigates. Native keeps Linking.
+              onPress={Platform.OS === 'web' ? undefined : openDirections}
+            >
+              <Ionicons name="navigate" size={13} color="#FFFFFF" />
+              <Text style={styles.navText}>Go</Text>
+            </TouchableOpacity>
+          )}
         </View>
       </Card>
     </TouchableOpacity>
@@ -105,6 +120,9 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   distText: { ...Theme.type.caption1, fontWeight: '600', color: Theme.colors.successText },
+  // Round 9: the straight-line qualifier — this number is never the
+  // route card's road distance.
+  straightLine: { fontSize: 10, fontWeight: '500', color: Theme.colors.onSurfaceVariant },
   actions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
   callBtn: {
     flex: 1,

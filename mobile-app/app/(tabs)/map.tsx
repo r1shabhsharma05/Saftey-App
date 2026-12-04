@@ -42,7 +42,15 @@ export default function SafeMapScreen() {
 
       try {
         const cached = await AsyncStorage.getItem('safePlacesCache');
-        if (cached) places = JSON.parse(cached);
+        if (cached) {
+          const parsed: unknown = JSON.parse(cached);
+          // Round 9: home stamps the cache {lat, lng, ts, places} —
+          // unwrap the stamped shape (fresh only); legacy bare arrays pass through.
+          const stamped = parsed && typeof parsed === 'object' ? (parsed as { places?: unknown; ts?: unknown }) : null;
+          const stampedFresh = !stamped || (typeof stamped.ts === 'number' && Date.now() - stamped.ts < 5 * 60 * 1000);
+          const list = stamped && Array.isArray(stamped.places) ? stamped.places : parsed;
+          if (Array.isArray(list) && stampedFresh) places = list;
+        }
       } catch {
         // Cache is optional — without it the page runs its own
         // predict-first fetch (it only skips that when injected

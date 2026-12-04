@@ -31,6 +31,36 @@ interface MapPlace {
   category?: string;
 }
 
+// Round 9: one mapping for predict payloads — the setup fetch and the
+// refined-fix re-seed both shape the backend list the same way.
+function toMapPlaces(list: unknown): MapPlace[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter(
+      (p) =>
+        p &&
+        typeof (p as { lat?: unknown }).lat === 'number' &&
+        typeof (p as { lng?: unknown }).lng === 'number'
+    )
+    .slice(0, MAX_URL_PLACES)
+    .map((p) => {
+      const q = p as {
+        id?: string | number;
+        lat: number;
+        lng: number;
+        name?: unknown;
+        category?: unknown;
+      };
+      return {
+        id: q.id ?? `${q.lat},${q.lng}`,
+        lat: q.lat,
+        lng: q.lng,
+        name: typeof q.name === 'string' ? q.name : undefined,
+        category: typeof q.category === 'string' ? q.category : undefined,
+      };
+    });
+}
+
 export default function SafeMapScreen() {
   const [mapUrl, setMapUrl] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -45,6 +75,10 @@ export default function SafeMapScreen() {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const seedRef = useRef<{ lat: number; lng: number } | null>(null);
   const paintedSeedRef = useRef<{ lat: number; lng: number } | null>(null);
+  // Round 9: has the iframe's page finished loading (so a postMessage
+  // will be heard), and a pins payload waiting for that load.
+  const iframeLoadedRef = useRef(false);
+  const forwardOnLoadRef = useRef<{ lat: number; lng: number; places: MapPlace[] } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -59,8 +93,13 @@ export default function SafeMapScreen() {
         const cached = await AsyncStorage.getItem('safePlacesCache');
         if (cached) {
           const parsed: unknown = JSON.parse(cached);
-          if (Array.isArray(parsed)) {
-            places = parsed
+          // Round 9: home stamps the cache {lat, lng, ts, places} —
+          // unwrap the stamped shape (fresh only); legacy bare arrays pass through.
+          const stamped = parsed && typeof parsed === 'object' ? (parsed as { places?: unknown; ts?: unknown }) : null;
+          const stampedFresh = !stamped || (typeof stamped.ts === 'number' && Date.now() - stamped.ts < 5 * 60 * 1000);
+          const cachedList = stamped && Array.isArray(stamped.places) ? stamped.places : parsed;
+          if (Array.isArray(cachedList) && stampedFresh) {
+            places = cachedList
               .filter((p) => p && typeof p.lat === 'number' && typeof p.lng === 'number')
               .slice(0, MAX_URL_PLACES)
               .map((p) => ({
@@ -88,10 +127,54 @@ export default function SafeMapScreen() {
       // the iframe when one exists (and updates seedRef so the route
       // fetch uses fresh coords); if no iframe exists yet, the onload
       // handler below forwards the refined seed instead.
+      // Round 9: the refined fix RE-SEEDS the map — re-fetch predict
+      // at the new fix and post {lat, lng, places,
+      // source:'google-places'} to the live iframe, so the pins and
+      // the route move with the dot. Never the dot alone, never a
+      // silent fall back to the Delhi default. If the iframe is not
+      // listening yet, the payload waits in forwardOnLoadRef and the
+      // onload handler forwards it. A failed predict leaves the dot
+      // move in place and the old pins standing — the honest fallback,
+      // not a silent re-seed to the wrong city.
       const fast = await getFastFix((fix) => {
         seedRef.current = { lat: fix.latitude, lng: fix.longitude };
         const frame = iframeRef.current;
         frame?.contentWindow?.postMessage({ lat: fix.latitude, lng: fix.longitude }, '*');
+        void (async () => {
+          try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 15000);
+            const res = await fetch(
+              `${getBackendUrl()}/safe-places/predict?lat=${fix.latitude}&lng=${fix.longitude}`,
+              { signal: controller.signal }
+            );
+            clearTimeout(timer);
+            if (!res.ok) {
+              // TEMP-DIAG round 9: remove after the retest proves the re-seed.
+              console.warn('[SafeMap reseed] predict status:', res.status, 'for', fix.latitude, fix.longitude);
+              return;
+            }
+            const data: unknown = await res.json();
+            const places = toMapPlaces((data as { places?: unknown })?.places);
+            if (places.length === 0) {
+              // TEMP-DIAG round 9: remove after the retest proves the re-seed.
+              console.warn('[SafeMap reseed] predict empty for', fix.latitude, fix.longitude);
+              return;
+            }
+            const payload = { lat: fix.latitude, lng: fix.longitude, places, source: 'google-places' as const };
+            const live = iframeRef.current;
+            if (live && iframeLoadedRef.current) {
+              live.contentWindow?.postMessage(payload, '*');
+            } else {
+              forwardOnLoadRef.current = payload;
+            }
+            // TEMP-DIAG round 9: remove after the retest proves the re-seed.
+            console.warn('[SafeMap reseed] posted', places.length, 'places for', fix.latitude, fix.longitude);
+          } catch {
+            // TEMP-DIAG round 9: remove after the retest proves the re-seed.
+            console.warn('[SafeMap reseed] predict fetch failed for', fix.latitude, fix.longitude);
+          }
+        })();
       });
       if (fast) {
         lat = fast.latitude;
@@ -144,10 +227,12 @@ export default function SafeMapScreen() {
       // and count (48 unverified) from the standalone (20 via Google
       // Places). The parent fetches because the iframed page cannot:
       // its sandboxed opaque origin fails the backend CORS allowlist.
-      // On success the URL updates once with the live pins (one
-      // iframe reload); on failure the painted cache — or the page's
-      // honest "unavailable" status — stays, a failed refresh never
-      // blanks the map.
+      // Round 9: on success the pins go into the LIVE iframe by
+      // postMessage — the old setMapUrl reloaded the whole page
+      // (second JS parse + tile fetch) and cost the 5–7 s paint.
+      // On failure the painted cache — or the page's honest
+      // "unavailable" status — stays, a failed refresh never blanks
+      // the map.
       {
         try {
           const controller = new AbortController();
@@ -159,33 +244,23 @@ export default function SafeMapScreen() {
           clearTimeout(timer);
           if (res.ok) {
             const data: unknown = await res.json();
-            const list = (data as { places?: unknown })?.places;
-            if (Array.isArray(list)) {
-              const fetched = list
-                .filter(
-                  (p) =>
-                    p &&
-                    typeof (p as { lat?: unknown }).lat === 'number' &&
-                    typeof (p as { lng?: unknown }).lng === 'number'
-                )
-                .slice(0, MAX_URL_PLACES)
-                .map((p) => {
-                  const q = p as {
-                    id?: string | number;
-                    lat: number;
-                    lng: number;
-                    name?: unknown;
-                    category?: unknown;
-                  };
-                  return {
-                    id: q.id ?? `${q.lat},${q.lng}`,
-                    lat: q.lat,
-                    lng: q.lng,
-                    name: typeof q.name === 'string' ? q.name : undefined,
-                    category: typeof q.category === 'string' ? q.category : undefined,
-                  };
-                });
-              if (fetched.length > 0 && !cancelled) setMapUrl(buildUrl(fetched, 'google-places'));
+            const fetched = toMapPlaces((data as { places?: unknown })?.places);
+            if (fetched.length > 0 && !cancelled) {
+              const frame = iframeRef.current;
+              if (frame && iframeLoadedRef.current) {
+                frame.contentWindow?.postMessage(
+                  { lat, lng, places: fetched, source: 'google-places' },
+                  '*'
+                );
+              } else if (frame) {
+                // Iframe created but its page not listening yet —
+                // the onload handler forwards this payload.
+                forwardOnLoadRef.current = { lat, lng, places: fetched };
+              } else {
+                // No iframe yet (predict beat the first paint) —
+                // fall back to the URL transport for this one load.
+                setMapUrl(buildUrl(fetched, 'google-places'));
+              }
             }
           }
         } catch {
@@ -214,7 +289,18 @@ export default function SafeMapScreen() {
     // Round 8 (E4): if a refined fix landed before this iframe
     // existed, forward it once the page is listening — the URL was
     // built with the older seed.
+    // Round 9: a pins payload that arrived before the page was
+    // listening (setup predict, or a refined-fix re-seed) goes first
+    // — it carries the coords too, so it supersedes the seed-only
+    // forward below.
     iframe.onload = () => {
+      iframeLoadedRef.current = true;
+      const pending = forwardOnLoadRef.current;
+      if (pending) {
+        forwardOnLoadRef.current = null;
+        iframe.contentWindow?.postMessage({ ...pending, source: 'google-places' }, '*');
+        return;
+      }
       const seed = seedRef.current;
       const painted = paintedSeedRef.current;
       if (seed && painted && (seed.lat !== painted.lat || seed.lng !== painted.lng)) {
@@ -241,6 +327,7 @@ export default function SafeMapScreen() {
     iframe.onerror = () => setError('Could not load the map.');
     el.appendChild(iframe);
     return () => {
+      iframeLoadedRef.current = false;
       iframeRef.current = null;
       el.removeChild(iframe);
     };
@@ -250,8 +337,10 @@ export default function SafeMapScreen() {
   // itself (Origin: null gets no ACAO), so it asks the parent for the
   // route and the parent fetches with the app origin and posts the
   // geometry back. Source-checked: only messages from our own iframe
-  // are answered. A failed parent fetch posts nothing — the iframe
-  // falls back to the straight line on its own timeout.
+  // are answered. Round 9: the reply echoes the request id (the
+  // iframe drops answers for superseded requests), and a failed
+  // fetch posts {type:'route-error', id} so the iframe retries at
+  // once instead of waiting out its 30 s timer.
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       const frame = iframeRef.current;
@@ -262,13 +351,15 @@ export default function SafeMapScreen() {
       } catch {
         return;
       }
-      const msg = d as { type?: unknown; place?: { lat?: unknown; lng?: unknown } };
+      const msg = d as { type?: unknown; id?: unknown; place?: { lat?: unknown; lng?: unknown } };
       if (!msg || msg.type !== 'route-request' || !msg.place) return;
       const toLat = Number(msg.place.lat);
       const toLng = Number(msg.place.lng);
       const seed = seedRef.current;
       if (!seed || !Number.isFinite(toLat) || !Number.isFinite(toLng)) return;
+      const reqId = msg.id;
       void (async () => {
+        const started = Date.now();
         try {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 15000);
@@ -277,14 +368,23 @@ export default function SafeMapScreen() {
             { signal: controller.signal }
           );
           clearTimeout(timer);
-          if (!res.ok) return;
+          // TEMP-DIAG round 9: remove after the retest proves the route mechanism.
+          console.warn('[SafeMap route] id:', reqId, 'seed:', seed.lat, seed.lng, 'to:', toLat, toLng, 'status:', res.status, 'ms:', Date.now() - started);
+          if (!res.ok) {
+            frame.contentWindow?.postMessage({ type: 'route-error', id: reqId }, '*');
+            return;
+          }
           const data: unknown = await res.json();
           const coords = (data as { coordinates?: unknown })?.coordinates;
-          if (!Array.isArray(coords) || coords.length < 2) return;
-          frame.contentWindow?.postMessage({ type: 'route', coordinates: coords }, '*');
-        } catch {
-          // Parent fetch failed — the iframe falls back to the
-          // straight line on its own timeout. Nothing to post.
+          if (!Array.isArray(coords) || coords.length < 2) {
+            frame.contentWindow?.postMessage({ type: 'route-error', id: reqId }, '*');
+            return;
+          }
+          frame.contentWindow?.postMessage({ type: 'route', id: reqId, coordinates: coords }, '*');
+        } catch (err) {
+          // TEMP-DIAG round 9: remove after the retest proves the route mechanism.
+          console.warn('[SafeMap route] id:', reqId, 'fetch failed after', Date.now() - started, 'ms:', err instanceof Error ? err.message : err);
+          frame.contentWindow?.postMessage({ type: 'route-error', id: reqId }, '*');
         }
       })();
     };

@@ -875,6 +875,33 @@ This section is deliberately honest — a safety app must not oversell itself.
 - **Still open:** the key (`GOOGLE_PLACES_API_KEY`) was set on the backend 30 Nov
   (Production) but no live Places call has been made yet — do not claim the model
   works end-to-end until a live test runs after this deploy.
+- **Round 9 (4 Dec):** the retest on the round-8 build found NO in-app tap
+  control responding at all on signed-in screens (14 taps, 7 controls dead;
+  login buttons still worked, real anchors still worked). Diagnosis found no
+  code mechanism in the `3a483c5..ca45d3e` window that explains it — every
+  candidate (covering overlay, anchor over-expansion, tab listeners, mount
+  exception, GPS remount, React Compiler, `vercel.json`) was disproved with
+  file:line evidence; most likely a deploy/session artifact (the retest began
+  under a minute after the new HTML published). No press code was touched on
+  a hypothesis — the retest must re-run on a fresh profile with
+  `elementFromPoint` / `el.click()` checks to discriminate. Map fixes in this
+  round: 3D columns render with `depthTest: false` (elevated geometry was
+  failing the depth test against the tile ground plane, so columns vanished
+  once tiles painted); Navigate's route channel hardened (30 s timeout + one
+  retry + request ids + `route-error` replies, and a refined GPS fix now
+  re-seeds pins and re-routes instead of moving the dot alone — the map had
+  been showing Delhi pins while home showed Mathura, because a direct-URL
+  `/map` load wipes the memory-only fix cache); first paint no longer reloads
+  the iframe — predict pins are postMessaged into the live page, and the
+  vendor scripts are preloaded (full paint ~2–3 s warm estimated; 1–2 s full
+  paint is not credibly reachable on this stack). Place data is now one
+  source: `/safe-places/predict` (Google) for every home surface, Overpass
+  only as fallback (it is down: backend proxy 502, direct 406); the cache is
+  stamped `{lat, lng, ts}` with a 5-minute / 5-km freshness rule; distances
+  are labelled (straight-line vs by road); unnamed OSM police nodes no longer
+  become directions targets. Temporary `TEMP-DIAG round 9` console warnings
+  log route-request ids and timings — remove them once the retest proves the
+  route mechanism.
 
 ---
 

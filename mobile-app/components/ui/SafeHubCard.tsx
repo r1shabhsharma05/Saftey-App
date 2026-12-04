@@ -11,6 +11,10 @@ export interface SafePlace {
   name: string;
   category: string;
   distance?: number;
+  /** Round 9: fetch-time straight-line distance (predict or
+   * Overpass). Preferred over the live `distance` — the live one is
+   * recomputed per render and drifts as GPS settles. */
+  distanceKm?: number | null;
   lat: number;
   lng: number;
   safety?: SafetyScore;
@@ -28,8 +32,21 @@ interface Props {
  */
 export default function SafeHubCard({ place, width = 148, ctaLabel = 'Get directions' }: Props) {
   const meta = categoryMeta(place.category);
+  // One labelled distance per surface: the fetch-time straight-line
+  // distanceKm when the fetch annotated one, else the live haversine
+  // metres as before. The "straight-line" qualifier is the label —
+  // this number is never the route card's road distance.
+  const distKm =
+    typeof place.distanceKm === 'number' && Number.isFinite(place.distanceKm) ? place.distanceKm : null;
   const dist = place.distance ?? 0;
-  const displayDist = dist > 1000 ? `${(dist / 1000).toFixed(1)} km` : `${Math.round(dist)} m`;
+  const displayDist =
+    distKm !== null
+      ? distKm >= 1
+        ? `${distKm.toFixed(1)} km`
+        : `${Math.round(distKm * 1000)} m`
+      : dist > 1000
+        ? `${(dist / 1000).toFixed(1)} km`
+        : `${Math.round(dist)} m`;
   const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${place.lat},${place.lng}`;
   const openDirections = () => Linking.openURL(directionsUrl);
 
@@ -49,7 +66,9 @@ export default function SafeHubCard({ place, width = 148, ctaLabel = 'Get direct
           <View style={[styles.iconDot, { backgroundColor: meta.color + '1F' }]}>
             <Ionicons name={meta.icon as any} size={22} color={meta.color} />
           </View>
-          <Text style={styles.distance}>{displayDist}</Text>
+          <Text style={styles.distance}>
+            {displayDist} <Text style={styles.straightLine}>straight-line</Text>
+          </Text>
         </View>
         <Text style={styles.name} numberOfLines={2}>
           {place.name}
@@ -80,6 +99,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   distance: { ...Theme.type.subhead, fontWeight: '600', color: Theme.colors.primaryText },
+  // Round 9: the straight-line qualifier — this number is never the
+  // route card's road distance.
+  straightLine: { fontSize: 10, fontWeight: '500', color: Theme.colors.onSurfaceVariant },
   name: {
     flex: 1,
     fontSize: 14,

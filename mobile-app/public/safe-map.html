@@ -8,6 +8,13 @@
 <link rel="preconnect" href="https://basemaps.cartocdn.com" />
     <link rel="preconnect" href="https://server.arcgisonline.com" />
 <link rel="stylesheet" href="vendor/maplibre-gl.css" />
+<!-- Round 9: preload the two vendored bundles (~2.45 MB) so the
+     browser discovers them without waiting for the HTML parse —
+     saves the discovery delay only (~100–300 ms); the download +
+     parse + one tile round trip remain, so this alone does not buy
+     a 1–2 s full paint. -->
+<link rel="preload" href="vendor/maplibre-gl.js" as="script" />
+<link rel="preload" href="vendor/deck.gl.min.js" as="script" />
 <style>
   :root {
     --bg: #0c0c1d;
