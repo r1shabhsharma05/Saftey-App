@@ -9,8 +9,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { loadCompiledModule } from './loadCompiledModule.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = mkdtempSync(join(tmpdir(), 'safelife-evidence-chunks-'));
@@ -31,7 +32,7 @@ try {
     pendingChunks,
     chunkBackoffMs,
     isValidEvidencePath,
-  } = await import(pathToFileURL(join(out, 'evidenceChunks.js')).href);
+  } = await loadCompiledModule(join(out, 'evidenceChunks.js'));
 
   // 5 s segments â€” the S4 loss bound.
   assert.equal(EVIDENCE_CHUNK_MS, 5000);
