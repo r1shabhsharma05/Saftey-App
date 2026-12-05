@@ -4,13 +4,13 @@
 // No test runner is installed in mobile-app, so this script compiles
 // the real utils/batteryAlerts.ts with the project's TypeScript into
 // a temp dir and asserts against the compiled output (no logic is
-// duplicated here — the worst case is built from the real helper).
+// duplicated here â€” the worst case is built from the real helper).
 // Run: `npm test` (or `node scripts/check-battery-queue-size.mjs`).
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -25,7 +25,7 @@ try {
     '--moduleResolution', 'node',
     '--skipLibCheck',
   ], { cwd: root, stdio: 'pipe' });
-  const { buildQueuedBatteryAlertPayload } = await import(join(out, 'utils', 'batteryAlerts.js'));
+  const { buildQueuedBatteryAlertPayload } = await import(pathToFileURL(join(out, 'utils', 'batteryAlerts.js')).href);
 
   // Worst case: 10 contacts with absurdly long names/phones, a long
   // user name/phone, and a 'final' burst naming a long alertId.
@@ -66,7 +66,7 @@ try {
   assert.equal(queued.lat, '28.612345');
   assert.equal(queued.battery, 5);
 
-  // 12 contacts in → 10 out.
+  // 12 contacts in â†’ 10 out.
   const over = buildQueuedBatteryAlertPayload({
     kind: 'low',
     lat: '0',
@@ -79,7 +79,8 @@ try {
   assert.equal(over.contacts.length, 10, 'contacts sliced to 10');
   assert.ok(!('alertId' in over), 'low alerts carry no alertId');
 
-  console.log(`ok — worst-case queued battery alert: ${stored.length} bytes (< 2048)`);
+  console.log(`ok â€” worst-case queued battery alert: ${stored.length} bytes (< 2048)`);
 } finally {
   rmSync(out, { recursive: true, force: true });
 }
+
