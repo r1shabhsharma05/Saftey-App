@@ -4,6 +4,12 @@ import { StyleSheet, View } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { Theme } from '@/constants/theme';
 
+const ContactsTabIcon = ({ color, focused }: { color: string; focused: boolean }) => (
+  <View style={[styles.iconOrb, focused && styles.iconOrbActive]}>
+    <Ionicons name={focused ? 'people' : 'people-outline'} size={23} color={color} />
+  </View>
+);
+
 /**
  * Floating glass tab bar — the 2026 premium pattern:
  * detached pill, hairline border, cyan glow, active icon in a tinted orb.
@@ -175,11 +181,7 @@ export default function TabLayout() {
         options={{
           title: 'CONTACTS',
           lazy: false,
-          tabBarIcon: ({ color, focused }) => (
-            <View style={[styles.iconOrb, focused && styles.iconOrbActive]}>
-              <Ionicons name={focused ? 'people' : 'people-outline'} size={23} color={color} />
-            </View>
-          ),
+          tabBarIcon: ContactsTabIcon,
         }}
       />
     </Tabs>
