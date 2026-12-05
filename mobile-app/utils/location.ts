@@ -32,6 +32,7 @@ export interface LatLng {
 
 export interface CachedFix extends LatLng {
   timestamp: number;
+  accuracyM?: number | null;
 }
 
 const CACHE_KEY = 'lastCoords';
@@ -46,6 +47,10 @@ let memoryCache: CachedFix | null = null;
 let lastPersistedFix: CachedFix | null = null;
 let lastPersistAtMs = 0;
 let freshFixInFlight: Promise<CachedFix | null> | null = null;
+let preciseFixInFlight: Promise<CachedFix | null> | null = null;
+
+const readAccuracyM = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 
 /** One writer for the cache (memory always; SecureStore throttled —
  * see the header note — same shape the dashboard seed already
@@ -81,6 +86,7 @@ export const readCachedFix = async (): Promise<CachedFix | null> => {
       latitude: parsed.latitude,
       longitude: parsed.longitude,
       timestamp: typeof parsed.timestamp === 'number' ? parsed.timestamp : 0,
+      accuracyM: readAccuracyM(parsed.accuracyM),
     };
     memoryCache = fix;
     return fix;
@@ -97,6 +103,7 @@ export const getLastKnownFix = async (): Promise<CachedFix | null> => {
       latitude: pos.coords.latitude,
       longitude: pos.coords.longitude,
       timestamp: pos.timestamp,
+      accuracyM: readAccuracyM(pos.coords.accuracy),
     };
     memoryCache = fix;
     return fix;
@@ -123,6 +130,7 @@ export const getFreshFix = (timeoutMs = FRESH_TIMEOUT_MS): Promise<CachedFix | n
         latitude: fresh.coords.latitude,
         longitude: fresh.coords.longitude,
         timestamp: Date.now(),
+        accuracyM: readAccuracyM(fresh.coords.accuracy),
       };
       await cacheFix(fix);
       return fix;
@@ -136,6 +144,43 @@ export const getFreshFix = (timeoutMs = FRESH_TIMEOUT_MS): Promise<CachedFix | n
   freshFixInFlight = request;
   void request.finally(() => {
     if (freshFixInFlight === request) freshFixInFlight = null;
+  });
+  return request;
+};
+
+/** A one-shot highest-accuracy fix for an explicit map locate action.
+ * Unlike the balanced background fix, this may take longer while GPS locks. */
+export const getPreciseFix = (timeoutMs = 20_000): Promise<CachedFix | null> => {
+  if (preciseFixInFlight) return preciseFixInFlight;
+
+  const request = (async (): Promise<CachedFix | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const fresh = await Promise.race([
+        Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Highest }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs);
+        }),
+      ]);
+      if (!fresh) return null;
+      const fix: CachedFix = {
+        latitude: fresh.coords.latitude,
+        longitude: fresh.coords.longitude,
+        timestamp: Date.now(),
+        accuracyM: readAccuracyM(fresh.coords.accuracy),
+      };
+      await cacheFix(fix);
+      return fix;
+    } catch {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  })();
+
+  preciseFixInFlight = request;
+  void request.finally(() => {
+    if (preciseFixInFlight === request) preciseFixInFlight = null;
   });
   return request;
 };
@@ -158,6 +203,17 @@ export const getFastFix = async (onFreshFix?: (fix: CachedFix) => void): Promise
   return cached;
 };
 
+/** Cache-first map seed, refined with the best current fix in the background. */
+export const getFastPreciseFix = async (
+  onPreciseFix?: (fix: CachedFix) => void
+): Promise<CachedFix | null> => {
+  const cached = (await readCachedFix()) ?? (await getLastKnownFix());
+  void getPreciseFix().then((fix) => {
+    if (fix) onPreciseFix?.(fix);
+  });
+  return cached;
+};
+
 /** For guardian pins: a fix fresh enough to send as live (<= 2 min).
  * Returns null rather than a stale pin. */
 export const getLivePinFix = async (): Promise<CachedFix | null> => {
@@ -168,4 +224,5 @@ export const getLivePinFix = async (): Promise<CachedFix | null> => {
   }
   return getFreshFix();
 };
+
 

@@ -51,6 +51,12 @@
     return out.length ? out : null;
   }
 
+  function normalizeAccuracyM(value) {
+    if (value === null || value === undefined || value === '') return null;
+    var accuracy = Number(value);
+    return isFinite(accuracy) && accuracy >= 0 && accuracy <= 100000 ? accuracy : null;
+  }
+
   function showError(msg) {
     document.getElementById('loading').classList.add('hidden');
     document.getElementById('error').style.display = 'flex';
@@ -80,7 +86,10 @@
         // Provenance from the parent (M-01: allowlist - only the exact
         // 'google-places' value is trusted; anything else stays unverified).
         var injSrc = injected.source === 'google-places' ? 'google-places' : null;
-        return { lat: injLat, lng: injLng, places: validatePlaces(injected.places), source: 'data', placesSource: injSrc };
+        return {
+          lat: injLat, lng: injLng, accuracyM: normalizeAccuracyM(injected.accuracyM),
+          places: validatePlaces(injected.places), source: 'data', placesSource: injSrc
+        };
       }
     }
     try {
@@ -98,10 +107,15 @@
         // only 'google-places' is trusted; anything else is unverified).
         var fixAge = parseInt(q.get('fixAgeMs'), 10);
         var ps = q.get('placesSource');
-        return { lat: lat, lng: lng, places: places, source: 'params', fixAgeMs: (isFinite(fixAge) && fixAge >= 0) ? fixAge : -1, placesSource: ps === 'google-places' || ps === 'overpass' ? ps : null };
+        return {
+          lat: lat, lng: lng, accuracyM: normalizeAccuracyM(q.get('accuracyM')),
+          places: places, source: 'params',
+          fixAgeMs: (isFinite(fixAge) && fixAge >= 0) ? fixAge : -1,
+          placesSource: ps === 'google-places' || ps === 'overpass' ? ps : null
+        };
       }
     } catch (e) { /* fall through */ }
-    return { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng, places: null, source: 'default' };
+    return { lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng, accuracyM: null, places: null, source: 'default' };
   }
 
   // Same resilient chain as the app (app/(tabs)/index.tsx fetchSafePlacesCache),
@@ -229,6 +243,7 @@
 
     var input = readInput();
     var userLat = input.lat, userLng = input.lng;
+    var userAccuracyM = input.accuracyM;
     var hasUserLocation = input.source !== 'default';
     var fixAgeMs = input.fixAgeMs || -1; // P1: -1 = no stamp (fresh or default centre)
 
@@ -350,6 +365,34 @@
     var staticLayers = null;
     var staticDirty = true;
 
+    function accuracyCircleFeature(lat, lng, radiusM) {
+      var radius = Math.min(radiusM, 50000);
+      var earthRadiusM = 6371008.8;
+      var angularDistance = radius / earthRadiusM;
+      var lat1 = lat * Math.PI / 180;
+      var lng1 = lng * Math.PI / 180;
+      var points = [];
+      var steps = 48;
+      for (var i = 0; i <= steps; i++) {
+        // Reverse bearing order to keep the GeoJSON exterior ring counterclockwise.
+        var bearing = -i * 2 * Math.PI / steps;
+        var lat2 = Math.asin(
+          Math.sin(lat1) * Math.cos(angularDistance) +
+          Math.cos(lat1) * Math.sin(angularDistance) * Math.cos(bearing)
+        );
+        var lng2 = lng1 + Math.atan2(
+          Math.sin(bearing) * Math.sin(angularDistance) * Math.cos(lat1),
+          Math.cos(angularDistance) - Math.sin(lat1) * Math.sin(lat2)
+        );
+        points.push([lng2 * 180 / Math.PI, lat2 * 180 / Math.PI]);
+      }
+      return {
+        type: 'Feature',
+        properties: { accuracyM: radiusM },
+        geometry: { type: 'Polygon', coordinates: [points] }
+      };
+    }
+
     function ensureMapLibreLayers() {
       if (!map.getSource('safelife-places')) {
         map.addSource('safelife-places', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
@@ -360,6 +403,17 @@
             'circle-color': ['match', ['get', 'category'], 'police', '#3b82f6', 'hospital', '#ef4444', 'crowd', '#f59e0b', 'university', '#22c55e', 'hostel', '#a855f7', '#64748b'],
             'circle-stroke-color': '#ffffff', 'circle-stroke-width': 2
           }
+        });
+      }
+      if (!map.getSource('safelife-user-accuracy')) {
+        map.addSource('safelife-user-accuracy', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+        map.addLayer({
+          id: 'safelife-user-accuracy-fill', type: 'fill', source: 'safelife-user-accuracy',
+          paint: { 'fill-color': '#22d3ee', 'fill-opacity': 0.12 }
+        });
+        map.addLayer({
+          id: 'safelife-user-accuracy-line', type: 'line', source: 'safelife-user-accuracy',
+          paint: { 'line-color': '#22d3ee', 'line-opacity': 0.7, 'line-width': 1.5 }
         });
       }
       if (!map.getSource('safelife-user')) {
@@ -400,6 +454,10 @@
         type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [userLng, userLat] }
       }] : [];
       map.getSource('safelife-user').setData({ type: 'FeatureCollection', features: userFeatures });
+      var accuracyFeatures = hasUserLocation && userAccuracyM !== null && userAccuracyM > 0
+        ? [accuracyCircleFeature(userLat, userLng, userAccuracyM)]
+        : [];
+      map.getSource('safelife-user-accuracy').setData({ type: 'FeatureCollection', features: accuracyFeatures });
       var routeCoords = state.showRoute && state.route?.geometry?.coordinates;
       var routeFeatures = routeCoords && routeCoords.length >= 2 ? [{
         type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: routeCoords }
@@ -531,6 +589,13 @@
       return '  |  location ' + (mins < 60 ? mins + 'm' : Math.floor(mins / 60) + 'h ' + (mins % 60) + 'm') + ' old';
     }
 
+    function locationAccuracyLabel() {
+      if (!hasUserLocation) return '';
+      return userAccuracyM === null
+        ? '  |  GPS accuracy unavailable'
+        : '  |  GPS accuracy ±' + fmtAccuracy(userAccuracyM);
+    }
+
     function placesSourceLabel() {
       if (placesSource === 'google-places') return '  |  via Google Places';
       if (placesSource === 'overpass') return '  |  via OpenStreetMap';
@@ -574,7 +639,7 @@
       document.getElementById('safeDir').textContent =
         dirLabel(bearingTo(place.lat, place.lng)) + ' - ' + fmtDistance(dist);
       document.getElementById('safeCard').classList.remove('hidden');
-      document.getElementById('status').textContent = state.places.length + ' safe places nearby' + placesSourceLabel() + fixAgeLabel() + rejectedFixNote;
+      document.getElementById('status').textContent = state.places.length + ' safe places nearby' + placesSourceLabel() + fixAgeLabel() + locationAccuracyLabel() + rejectedFixNote;
     }
 
     // Round 8: the sandboxed iframe's Origin is null, so the backend
@@ -698,7 +763,7 @@
       state.places = places;
       staticDirty = true;
       if (!places.length) {
-        document.getElementById('status').textContent = 'No safe places found nearby';
+        document.getElementById('status').textContent = 'No safe places found nearby' + locationAccuracyLabel();
         document.getElementById('loading').classList.add('hidden');
         renderLayers();
         return null;
@@ -859,12 +924,15 @@
             ? haversine(userLat, userLng, Number(d.lat), Number(d.lng))
             : Infinity;
           userLat = Number(d.lat); userLng = Number(d.lng);
+          userAccuracyM = normalizeAccuracyM(d.accuracyM);
+          fixAgeMs = 0;
           hasUserLocation = true;
           if (movedM > 500 || d.locate === true) {
             map.flyTo({ center: [userLng, userLat], zoom: map.getZoom() });
             fittedView = false; // applyPlaces re-fits user + places for the new centre
           }
           staticDirty = true; renderLayers(); // move the user dot to the refined fix
+          document.getElementById('status').textContent = 'Location updated' + locationAccuracyLabel();
           var places = validatePlaces(d.places);
           if (places) {
             if (gen !== null) placesGen = gen; else placesGen += 1;
@@ -914,7 +982,7 @@
         cachedAgeMs = cached.ageMs;
         applyPlaces(cached.places);
       } else {
-        document.getElementById('status').textContent = 'Finding safe places nearby...';
+        document.getElementById('status').textContent = 'Finding safe places nearby...' + locationAccuracyLabel();
       }
       fetchPlaces(lat, lng)
         .then(function (places) {
@@ -926,7 +994,7 @@
           // Round 10: a failed refresh never overwrites the live
           // status while pins are on screen - and when there is
           // nothing to show, name the reason the fetch chain knows.
-          if (!cached && state.places.length === 0) document.getElementById('status').textContent = 'Safe places unavailable - ' + (e?.message || 'check connection');
+          if (!cached && state.places.length === 0) document.getElementById('status').textContent = 'Safe places unavailable - ' + (e?.message || 'check connection') + locationAccuracyLabel();
         });
     }
 
@@ -975,7 +1043,7 @@
           // Automatic fix only: never yank the camera after the user
           // has panned away from the default view.
           if (!manual && userMoved) return;
-          setUserLocation(pos.coords.latitude, pos.coords.longitude);
+          setUserLocation(pos.coords.latitude, pos.coords.longitude, acc);
         },
         function (e) {
           locateBtn.classList.remove('maplibregl-ctrl-geolocate-waiting');
@@ -985,17 +1053,20 @@
           if (e?.code === 3) failure = 'location timed out';
           if (manual || input.source === 'default') document.getElementById('status').textContent = 'Could not confirm your location - ' + failure;
         },
-        { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+        { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 }
       );
     }
 
     // Move the map + user dot + places to a new position (geolocation,
     // "locate me" button). Rendered immediately; places reload for it.
-    function setUserLocation(lat, lng) {
+    function setUserLocation(lat, lng, accuracyM) {
       userLat = lat; userLng = lng;
+      userAccuracyM = normalizeAccuracyM(accuracyM);
+      fixAgeMs = 0;
       hasUserLocation = true;
       map.flyTo({ center: [userLng, userLat], zoom: 15 });
       staticDirty = true; renderLayers();
+      document.getElementById('status').textContent = 'Location updated' + locationAccuracyLabel();
       loadPlacesFor(userLat, userLng);
     }
 
@@ -1054,4 +1125,5 @@
     initSafe();
   }
 })();
+
 
