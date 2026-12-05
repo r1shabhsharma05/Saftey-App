@@ -4,17 +4,13 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="referrer" content="strict-origin-when-cross-origin" />
-<title>SafeLife — Safe Map 3D</title>
+<title>SafeLife â€” Safe Map 3D</title>
 <link rel="preconnect" href="https://basemaps.cartocdn.com" />
     <link rel="preconnect" href="https://server.arcgisonline.com" />
 <link rel="stylesheet" href="vendor/maplibre-gl.css" />
-<!-- Round 9: preload the two vendored bundles (~2.45 MB) so the
-     browser discovers them without waiting for the HTML parse —
-     saves the discovery delay only (~100–300 ms); the download +
-     parse + one tile round trip remain, so this alone does not buy
-     a 1–2 s full paint. -->
+<!-- Load the basemap first. The optional 3D renderer is requested only
+     after MapLibre paints, so its large bundle cannot delay first paint. -->
 <link rel="preload" href="vendor/maplibre-gl.js" as="script" />
-<link rel="preload" href="vendor/deck.gl.min.js" as="script" />
 <style>
   :root {
     --bg: #08111f;
@@ -86,7 +82,7 @@
 <div id="map" aria-label="3D safe places map"></div>
 
 <div class="overlay topbar">
-  <div class="brand"><b>SAFE MAP 3D</b><span><span class="live-dot"></span><span id="status">Loading map…</span></span></div>
+  <div class="brand"><b>SAFE MAP 3D</b><span><span class="live-dot"></span><span id="status">Loading mapâ€¦</span></span></div>
 </div>
 
 <div class="overlay legend" id="legend">
@@ -99,16 +95,16 @@
 
 <div class="overlay card hidden" id="safeCard">
   <div class="eyebrow">Nearest safe place</div>
-  <h2 id="safeName">—</h2>
-  <p id="safeMeta">—</p>
+  <h2 id="safeName">â€”</h2>
+  <p id="safeMeta">â€”</p>
   <p class="dir" id="safeDir"></p>
   <div class="row">
-    <button class="btn" id="navBtn" type="button">Navigate →</button>
+    <button class="btn" id="navBtn" type="button">Navigate â†’</button>
     <button class="btn ghost" id="routeBtn" type="button">Hide route</button>
   </div>
 </div>
 
-<div id="loading"><div class="spinner"></div><p>Loading 3D map…</p></div>
+<div id="loading"><div class="spinner"></div><p>Loading 3D mapâ€¦</p></div>
 <div id="error"><h2>Map failed to load</h2><p id="errorMsg">Check your connection and try again.</p><button class="btn ghost" id="retryBtn" type="button">Try again</button></div>
 
 <!-- Map libraries self-hosted (vendor/) instead of unpkg CDN: same-origin
@@ -116,7 +112,6 @@
      longer leave the page on the spinner forever. Exact same bytes as the
      pinned CDN versions (maplibre-gl 5.7.0, deck.gl 9.1.0). -->
 <script defer src="vendor/maplibre-gl.js"></script>
-<script defer src="vendor/deck.gl.min.js"></script>
 <script defer src="safe-map.js"></script>
 </body>
 </html>
