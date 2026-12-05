@@ -18,7 +18,7 @@ export interface AuditEvent {
 
 export type AuditLogResult =
   | { ok: true; events: AuditEvent[] }
-  | { ok: false; reason: 'not-configured' | 'unauthorized' | 'unreachable' };
+  | { ok: false; reason: 'not-configured' | 'unauthorized' | 'forbidden' | 'unreachable' };
 
 const isAuditEvent = (e: unknown): e is AuditEvent =>
   !!e &&
@@ -42,6 +42,7 @@ export const fetchAuditEvents = async (): Promise<AuditLogResult> => {
     });
     if (response.status === 503) return { ok: false, reason: 'not-configured' };
     if (response.status === 401) return { ok: false, reason: 'unauthorized' };
+    if (response.status === 403) return { ok: false, reason: 'forbidden' };
     if (!response.ok) return { ok: false, reason: 'unreachable' };
     const data = await response.json().catch(() => null);
     const events = Array.isArray((data as { events?: unknown } | null)?.events)
