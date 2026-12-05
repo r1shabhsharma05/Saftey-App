@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -25,7 +25,7 @@ try {
   ], { cwd: root, stdio: 'pipe' });
   // Single-file compile: tsc's common root is utils/ itself, so the
   // output lands at out/voiceTrigger.js, not out/utils/voiceTrigger.js.
-  const { countHelpWords, createVoiceTriggerDetector } = await import(join(out, 'voiceTrigger.js'));
+  const { countHelpWords, createVoiceTriggerDetector } = await import(pathToFileURL(join(out, 'voiceTrigger.js')).href);
 
   // Word-boundary counting: "helpful"/"helping"/"helped" score 0.
   assert.equal(countHelpWords('help help'), 2);
@@ -79,7 +79,8 @@ try {
   d5.reset();
   assert.equal(d5.feed('help help'), 'fired');
 
-  console.log('ok — voice trigger: "help help" fires, single help only arms, helpful/helping never fire');
+  console.log('ok â€” voice trigger: "help help" fires, single help only arms, helpful/helping never fire');
 } finally {
   rmSync(out, { recursive: true, force: true });
 }
+
