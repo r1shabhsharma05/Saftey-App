@@ -589,7 +589,7 @@
     // 2-point segment pretending to be a route.
     function routeUnavailable() {
       state.route = null; staticDirty = true; renderLayers();
-      document.getElementById('status').textContent = 'Route unavailable - couldn't load the road route';
+      document.getElementById('status').textContent = 'Route unavailable - could not load the road route';
       var nav = document.getElementById('navBtn');
       if (nav) nav.textContent = 'Retry route';
     }
@@ -834,8 +834,8 @@
         if (d && d.type === 'locate-error') {
           clearTimeout(locateTimer);
           document.getElementById('status').textContent = d.reason === 'no-fix'
-            ? 'Couldn't get your location - the app has no GPS fix yet'
-            : 'Couldn't get your location - places lookup failed, try again';
+            ? 'Could not get your location - the app has no GPS fix yet'
+            : 'Could not get your location - places lookup failed, try again';
           return;
         }
         if (d && validCoords(Number(d.lat), Number(d.lng))) {
