@@ -505,6 +505,7 @@
         } catch (error) {
           // Intentionally suppress this exception: Deck.gl is optional, and the
           // loaded MapLibre base map must remain usable without the overlay.
+          console.warn('Optional Deck.gl overlay failed to initialize; continuing with the base map.', error);
           overlay = null;
           document.getElementById('status').textContent = '3D layer unavailable - showing the standard map';
         }
