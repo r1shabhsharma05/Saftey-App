@@ -1,22 +1,23 @@
 // H1/H3: WEB branch of the Turnstile widget. The native branch
 // renders Turnstile inside a react-native-webview WebView, which is
 // unsupported on web ("React Native WebView does not support this
-// platform") — so on web the script loads directly into the page
+// platform") - so on web the script loads directly into the page
 // and the challenge renders into a plain DOM element. Same props
 // and token contract as TurnstileWidget.tsx; Expo/Metro picks this
 // file for web builds automatically (*.web.tsx). It does NOT import
-// the native widget — that would pull react-native-webview into the
+// the native widget - that would pull react-native-webview into the
 // web bundle. All window/document access is inside useEffect, so
 // the Node static render is safe.
 //
-// Config: EXPO_PUBLIC_TURNSTILE_SITE_KEY (public site key — safe to
+// Config: EXPO_PUBLIC_TURNSTILE_SITE_KEY (public site key - safe to
 // ship in the bundle). With no site key the widget renders a quiet
-// notice and reports no token, and the calls proceed without one —
+// notice and reports no token, and the calls proceed without one -
 // the server fails open while TURNSTILE_SECRET_KEY is unset, and
 // rejects token-less requests once it is set. Both keys are the
-// owner's step — never invent a key value here.
+// owner's step - never invent a key value here.
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
+import TurnstileRetryView from './TurnstileRetryView';
 
 const TURNSTILE_SITE_KEY = process.env.EXPO_PUBLIC_TURNSTILE_SITE_KEY ?? '';
 
@@ -30,7 +31,7 @@ export interface TurnstileWidgetHandle {
 
 interface TurnstileWidgetProps {
   /** Called with a fresh token when the challenge solves, and with
-   * null when the token expires / the widget errors — the parent
+   * null when the token expires / the widget errors - the parent
    * must not reuse a nulled token. */
   onToken: (token: string | null) => void;
 }
@@ -50,6 +51,7 @@ const SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render
 const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
   function TurnstileWidget({ onToken }, ref) {
   const [failed, setFailed] = useState(false);
+  const [retryVersion, setRetryVersion] = useState(0);
   // Callback ref (not useRef<View>): the View's ref type is the
   // native element, and on web that IS the DOM node Turnstile needs.
   // A block-body callback returns undefined, so React 19 does not
@@ -68,7 +70,7 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
       try {
         window.turnstile?.reset?.(widgetIdRef.current);
       } catch {
-        // Reset is best-effort — a stale token is still never
+        // Reset is best-effort - a stale token is still never
         // reused, because the parent cleared it above.
       }
     },
@@ -85,7 +87,7 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
       try {
         widgetIdRef.current = window.turnstile.render(el, {
           sitekey: TURNSTILE_SITE_KEY,
-          callback: (token: string) => onTokenRef.current(token),
+          callback: (token: string) => { setFailed(false); onTokenRef.current(token); },
           'expired-callback': () => onTokenRef.current(null),
           'error-callback': () => {
             setFailed(true);
@@ -104,7 +106,7 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
       script.src = SCRIPT_SRC;
       script.async = true;
       script.defer = true;
-      // L-16: no SRI hash on this script on purpose — Cloudflare
+      // L-16: no SRI hash on this script on purpose - Cloudflare
       // publishes no stable hash for api.js (the file changes
       // without versioning), so any hash here would be faked and
       // would break the widget on the next Cloudflare deploy
@@ -124,14 +126,14 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
         try {
           window.turnstile?.remove?.(widgetIdRef.current);
         } catch {
-          // Removal is cleanup-only — a leftover widget is harmless.
+          // Removal is cleanup-only - a leftover widget is harmless.
         }
       }
     };
-  }, []);
+  }, [retryVersion]);
 
   if (!TURNSTILE_SITE_KEY) {
-    // Unconfigured: no key, no challenge — the calls proceed
+    // Unconfigured: no key, no challenge - the calls proceed
     // token-less and the server decides (see header note).
     return (
       <View style={styles.notice}>
@@ -148,7 +150,14 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
         }}
         style={styles.slot}
       />
-      {failed ? <Text style={styles.errorText}>Bot check failed to load — try again.</Text> : null}
+      {failed ? (
+        <TurnstileRetryView
+          onRetry={() => {
+            setFailed(false);
+            setRetryVersion((version) => version + 1);
+          }}
+        />
+      ) : null}
     </View>
   );
   }
@@ -162,4 +171,8 @@ const styles = StyleSheet.create({
   notice: { marginTop: 14, alignItems: 'center' },
   noticeText: { color: '#71717a', fontSize: 12 },
   errorText: { color: '#f87171', fontSize: 12, textAlign: 'center', marginTop: 4 },
+  errorRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10 },
+  retryButton: { paddingHorizontal: 10, paddingVertical: 4 },
+  retryText: { color: '#78dce8', fontSize: 12, fontWeight: '600' },
 });
+

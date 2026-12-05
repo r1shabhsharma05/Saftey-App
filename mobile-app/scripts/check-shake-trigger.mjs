@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { loadCompiledModule } from './loadCompiledModule.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = mkdtempSync(join(tmpdir(), 'safelife-shake-trigger-'));
@@ -25,9 +26,9 @@ try {
   ], { cwd: root, stdio: 'pipe' });
   // Single-file compile: tsc's common root is utils/ itself, so the
   // output lands at out/shakeTrigger.js, not out/utils/shakeTrigger.js.
-  const { createShakeDetector } = await import(join(out, 'shakeTrigger.js'));
+  const { createShakeDetector } = await loadCompiledModule(join(out, 'shakeTrigger.js'));
 
-  // Fake clock + helpers: rest is (0, 0, 1) — gravity only, ~1g.
+  // Fake clock + helpers: rest is (0, 0, 1) â€” gravity only, ~1g.
   let now = 1000000;
   const clock = () => now;
   const rest = (d) => d.feed(0, 0, 1);
@@ -100,7 +101,8 @@ try {
   now += 200;
   assert.equal(spike(d7), true);
 
-  console.log('ok — shake trigger: 3 sharp shakes fire, rest / 2 shakes / slow shakes never fire');
+  console.log('ok â€” shake trigger: 3 sharp shakes fire, rest / 2 shakes / slow shakes never fire');
 } finally {
   rmSync(out, { recursive: true, force: true });
 }
+

@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { loadCompiledModule } from './loadCompiledModule.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = mkdtempSync(join(tmpdir(), 'safelife-evidence-vault-'));
@@ -25,11 +26,11 @@ try {
     '--moduleResolution', 'node',
     '--skipLibCheck',
   ], { cwd: root, stdio: 'pipe' });
-  const { fetchVault, fetchVaultProof, shortHash } = await import(join(out, 'evidenceVault.js'));
+  const { fetchVault, fetchVaultProof, shortHash } = await loadCompiledModule(join(out, 'evidenceVault.js'));
 
-  // Short hashes are display-only — the full hash lives in the proof.
-  assert.equal(shortHash('9f2c41aa08d7e5f1'), '9f2c41aa08d7…');
-  assert.equal(shortHash(null), '—');
+  // Short hashes are display-only â€” the full hash lives in the proof.
+  assert.equal(shortHash('9f2c41aa08d7e5f1'), '9f2c41aa08d7â€¦');
+  assert.equal(shortHash(null), 'â€”');
 
   const vaultBody = {
     success: true,
@@ -68,7 +69,7 @@ try {
   assert.equal(proof?.version, 1);
   assert.equal(proof?.rootHash, 'bb');
 
-  // Non-OK is unavailable (null) — never shown as verified.
+  // Non-OK is unavailable (null) â€” never shown as verified.
   globalThis.fetch = async () => ({ ok: false, json: async () => ({}) });
   assert.equal(await fetchVault('https://backend.example', 'alert-1', {}), null);
   assert.equal(await fetchVaultProof('https://backend.example', 'alert-1', {}), null);
@@ -85,3 +86,4 @@ try {
 } finally {
   rmSync(out, { recursive: true, force: true });
 }
+

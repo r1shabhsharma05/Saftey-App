@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { loadCompiledModule } from './loadCompiledModule.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = mkdtempSync(join(tmpdir(), 'safelife-voice-listener-'));
@@ -44,9 +45,9 @@ try {
     '--moduleResolution', 'node',
     '--skipLibCheck',
   ], { cwd: root, stdio: 'pipe' });
-  const { startVoiceListener } = await import(join(out, 'voiceListener.js'));
+  const { startVoiceListener } = await loadCompiledModule(join(out, 'voiceListener.js'));
 
-  // 1. No native module (Expo Go) → unavailable, never throws.
+  // 1. No native module (Expo Go) â†’ unavailable, never throws.
   {
     const statuses = [];
     const stop = startVoiceListener(
@@ -57,7 +58,7 @@ try {
     stop();
   }
 
-  // 2. Permission denied → denied, recognizer never started.
+  // 2. Permission denied â†’ denied, recognizer never started.
   {
     const fake = fakeModule({ granted: false });
     const statuses = [];
@@ -71,7 +72,7 @@ try {
     stop();
   }
 
-  // 3. Granted → listening; "help" alone arms, second "help" fires once.
+  // 3. Granted â†’ listening; "help" alone arms, second "help" fires once.
   {
     const fake = fakeModule();
     const statuses = [];
@@ -107,3 +108,4 @@ try {
 } finally {
   rmSync(out, { recursive: true, force: true });
 }
+
