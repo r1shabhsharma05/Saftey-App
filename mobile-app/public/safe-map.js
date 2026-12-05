@@ -503,7 +503,8 @@
           staticDirty = true;
           renderLayers();
         } catch (error) {
-          // Deck.gl is optional; keep the loaded MapLibre base map usable.
+          // Intentionally suppress this exception: Deck.gl is optional, and the
+          // loaded MapLibre base map must remain usable without the overlay.
           overlay = null;
           document.getElementById('status').textContent = '3D layer unavailable - showing the standard map';
         }
