@@ -568,6 +568,8 @@ export default function PremiumProfileScreen() {
                 ? 'Audit log unavailable — Supabase not configured.'
                 : auditLog.reason === 'unauthorized'
                   ? 'Audit log unavailable — sign-in required.'
+                  : auditLog.reason === 'forbidden'
+                  ? 'Audit log unavailable — admin access required.'
                   : 'Audit log unavailable — backend unreachable.'}
             </Text>
           ) : auditLog.events.length === 0 ? (
