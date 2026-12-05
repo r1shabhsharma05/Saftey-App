@@ -1,4 +1,4 @@
-// Cloudflare Turnstile widget (run-3 F-6.3) — bot check on the
+// Cloudflare Turnstile widget (run-3 F-6.3) â€” bot check on the
 // app's OTP request-code paths (signup + login + guardian verification).
 //
 // How it works: Turnstile's JS only runs in a browser, so the widget
@@ -10,23 +10,23 @@
 // to requestSignupCode / requestForgotPassword (utils/phoneAuth.ts),
 // which forward it as `turnstileToken`. The server verifies it
 // against TURNSTILE_SECRET_KEY before issuing any SMS code. (The
-// old comment named requestLoginCode here — the login-OTP client
+// old comment named requestLoginCode here â€” the login-OTP client
 // functions were deleted in L1; login uses the password flow now.)
 //
-// Config: EXPO_PUBLIC_TURNSTILE_SITE_KEY (public site key — safe to
+// Config: EXPO_PUBLIC_TURNSTILE_SITE_KEY (public site key â€” safe to
 // ship in the bundle; see mobile-app/.env.example). With no site key
 // the widget renders a quiet notice and reports no token, and the
-// request-code calls proceed without one — the server fails open
+// request-code calls proceed without one â€” the server fails open
 // while TURNSTILE_SECRET_KEY is unset, and rejects token-less
 // requests once it is set. So the widget alone does not enforce
 // anything: the site key + the Vercel secret key are both required
-// (both are the USER's step — never invent a key value here).
+// (both are the USER's step â€” never invent a key value here).
 //
 // Dependency: react-native-webview (declared in package.json; run
 // `npx expo install react-native-webview` on an unrestricted machine
 // if node_modules was installed before it was added).
 import React, { forwardRef, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 
 export const TURNSTILE_SITE_KEY = process.env.EXPO_PUBLIC_TURNSTILE_SITE_KEY ?? '';
@@ -41,7 +41,7 @@ export interface TurnstileWidgetHandle {
 
 interface TurnstileWidgetProps {
   /** Called with a fresh token when the challenge solves, and with
-   * null when the token expires / the widget errors — the parent
+   * null when the token expires / the widget errors â€” the parent
    * must not reuse a nulled token. */
   onToken: (token: string | null) => void;
 }
@@ -56,7 +56,7 @@ const buildHtml = (sitekey: string): string => `<!DOCTYPE html>
 function post(msg){ window.ReactNativeWebView.postMessage(JSON.stringify(msg)); }
 var renderAttempts = 0;
 function renderWidget(){
-  // O-11.2: capped retry — the old code retried every 200 ms
+  // O-11.2: capped retry â€” the old code retried every 200 ms
   // forever when the Turnstile script never loaded. After ~25 tries
   // (~5 s) give up and report an error so the parent can show a
   // clear error state instead of spinning silently.
@@ -78,7 +78,7 @@ renderWidget();
 
 // react-native-webview's generic declaration types WebView as a plain
 // FunctionComponent with no ref support, so any ref prop makes tsc
-// reject the whole element (TS2769) — the ref itself is real at runtime
+// reject the whole element (TS2769) â€” the ref itself is real at runtime
 // (reset() calls injectJavaScript on it), so widen the component type
 // locally instead of suppressing the error.
 const WebViewWithRef = WebView as unknown as React.ComponentType<
@@ -90,6 +90,7 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
   ref
 ) {
   const [failed, setFailed] = useState(false);
+  const [retryVersion, setRetryVersion] = useState(0);
   const lastToken = useRef<string | null>(null);
   const webViewRef = useRef<WebView | null>(null);
   const onTokenRef = useRef(onToken);
@@ -98,7 +99,7 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
 
   // M-03: reset the challenge so the next verified use gets a fresh
   // single-use token. turnstile.reset() with no widget id resets
-  // every widget on the page — this page has exactly one — and the
+  // every widget on the page â€” this page has exactly one â€” and the
   // render callback fires again with the new token.
   useImperativeHandle(ref, () => ({
     reset: () => {
@@ -111,7 +112,7 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
   }));
 
   if (!TURNSTILE_SITE_KEY) {
-    // Unconfigured: no key, no challenge — the request-code calls
+    // Unconfigured: no key, no challenge â€” the request-code calls
     // proceed token-less and the server decides (see header note).
     return (
       <View style={styles.notice}>
@@ -124,6 +125,7 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
     try {
       const msg = JSON.parse(event.nativeEvent.data) as { type?: string; token?: string };
       if (msg.type === 'token' && typeof msg.token === 'string') {
+        setFailed(false);
         lastToken.current = msg.token;
         onToken(msg.token);
       } else if (msg.type === 'expired' || msg.type === 'error') {
@@ -132,13 +134,14 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
         onToken(null);
       }
     } catch {
-      // A malformed postMessage is ignored — no token is reported.
+      // A malformed postMessage is ignored â€” no token is reported.
     }
   };
 
   return (
     <View style={styles.widget}>
       <WebViewWithRef
+        key={retryVersion}
         ref={webViewRef}
         source={{ html }}
         style={styles.webview}
@@ -147,11 +150,25 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
         domStorageEnabled={false}
         onMessage={handleMessage}
         onError={() => setFailed(true)}
-        // The widget page is our own inline HTML, not a browsed site:
-        // no navigation away from it is ever expected.
-        onShouldStartLoadWithRequest={() => false}
+        // Turnstile loads its interactive challenge in a Cloudflare
+        // iframe. Blocking every navigation leaves the widget stuck
+        // after the API script loads. Allow only its challenge origin.
+        onShouldStartLoadWithRequest={({ url }) =>
+          url === 'about:blank' || url.startsWith('https://challenges.cloudflare.com/')
+        }
       />
-      {failed ? <Text style={styles.errorText}>Bot check failed to load — try again.</Text> : null}
+      {failed ? (
+        <View style={styles.errorRow}>
+          <Text style={styles.errorText}>Bot check failed to load.</Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => { setFailed(false); setRetryVersion((version) => version + 1); }}
+            style={styles.retryButton}
+          >
+            <Text style={styles.retryText}>Retry</Text>
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -164,4 +181,8 @@ const styles = StyleSheet.create({
   notice: { marginTop: 14, alignItems: 'center' },
   noticeText: { color: '#71717a', fontSize: 12 },
   errorText: { color: '#f87171', fontSize: 12, textAlign: 'center', marginTop: 4 },
+  errorRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10 },
+  retryButton: { paddingHorizontal: 10, paddingVertical: 4 },
+  retryText: { color: '#78dce8', fontSize: 12, fontWeight: '600' },
 });
+
