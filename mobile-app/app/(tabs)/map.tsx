@@ -4,7 +4,7 @@ import { ActivityIndicator, Platform, StyleSheet, Text, TouchableOpacity, View }
 import type { WebView as WebViewType } from 'react-native-webview';
 import { Theme } from '@/constants/theme';
 import { calculateDistance } from '@/utils/escapeLogic';
-import { getFastFix, getFreshFix } from '@/utils/location';
+import { getFastPreciseFix, getPreciseFix } from '@/utils/location';
 import { fetchSafeMapPlaces, type SafeMapPlacesSource } from '@/utils/safeMapPlaces';
 
 const WebView = lazy(() =>
@@ -27,6 +27,7 @@ interface MapPlace {
 interface MapSeed {
   lat: number;
   lng: number;
+  accuracyM?: number | null;
   places: MapPlace[];
   source: SafeMapPlacesSource;
   gen: number;
@@ -96,9 +97,16 @@ export default function SafeMapScreen() {
   const webViewRef = useRef<WebViewType | null>(null);
   const webViewReadyRef = useRef(false);
   const pendingEventRef = useRef<MapBridgeEvent | null>(null);
-  const seedRef = useRef<{ lat: number; lng: number } | null>(null);
+  const seedRef = useRef<{ lat: number; lng: number; accuracyM?: number | null } | null>(null);
   const generationRef = useRef(0);
-  const activeRequestRef = useRef<{ key: string; locate: boolean; promise: Promise<void> } | null>(null);
+  const activeRequestRef = useRef<{
+    key: string;
+    locate: boolean;
+    lat: number;
+    lng: number;
+    accuracyM?: number | null;
+    promise: Promise<void>;
+  } | null>(null);
 
   const sendToMap = (event: MapBridgeEvent) => {
     if (!webViewRef.current || !webViewReadyRef.current) {
@@ -113,24 +121,29 @@ export default function SafeMapScreen() {
   const fetchPlacesFor = (
     lat: number,
     lng: number,
-    locate = false
+    locate = false,
+    accuracyM?: number | null
   ): Promise<void> => {
     const key = `${lat.toFixed(4)},${lng.toFixed(4)}`;
     if (activeRequestRef.current?.key === key) {
+      activeRequestRef.current.lat = lat;
+      activeRequestRef.current.lng = lng;
       if (locate) activeRequestRef.current.locate = true;
+      if (accuracyM !== undefined) activeRequestRef.current.accuracyM = accuracyM;
       return activeRequestRef.current.promise;
     }
 
     const generation = ++generationRef.current;
-    const request = { key, locate, promise: Promise.resolve() };
+    const request = { key, locate, lat, lng, accuracyM, promise: Promise.resolve() };
     activeRequestRef.current = request;
     const promise = (async () => {
       try {
         const result = await fetchSafeMapPlaces(lat, lng);
         if (generation !== generationRef.current) return;
         sendToMap({
-          lat,
-          lng,
+          lat: request.lat,
+          lng: request.lng,
+          accuracyM: request.accuracyM ?? null,
           places: result.places,
           source: result.source,
           gen: generation,
@@ -171,12 +184,13 @@ export default function SafeMapScreen() {
         // Cached places are optional; a live request fills them in.
       }
 
-      const fast = await getFastFix((fix) => {
+      const fast = await getFastPreciseFix((fix) => {
         if (cancelled) return;
         const lat = fix.latitude;
         const lng = fix.longitude;
-        seedRef.current = { lat, lng };
-      void fetchPlacesFor(lat, lng, true);
+        const accuracyM = fix.accuracyM ?? null;
+        seedRef.current = { lat, lng, accuracyM };
+        void fetchPlacesFor(lat, lng, false, accuracyM);
       });
       if (cancelled) return;
 
@@ -190,21 +204,23 @@ export default function SafeMapScreen() {
 
       const lat = fast.latitude;
       const lng = fast.longitude;
-      seedRef.current = { lat, lng };
+      const accuracyM = fast.accuracyM ?? null;
+      seedRef.current = { lat, lng, accuracyM };
       const nearestCached = cachedPlaces.length
         ? Math.min(...cachedPlaces.map((place) => calculateDistance(lat, lng, place.lat, place.lng)))
         : Infinity;
       if (nearestCached > 20_000) cachedPlaces = [];
 
       const fixAgeMs = Math.max(0, Date.now() - fast.timestamp);
-      const params = `lat=${lat}&lng=${lng}&fixAgeMs=${fixAgeMs}`;
+      const accuracyParam = accuracyM === null ? '' : `&accuracyM=${accuracyM}`;
+      const params = `lat=${lat}&lng=${lng}&fixAgeMs=${fixAgeMs}${accuracyParam}`;
       const url =
         cachedPlaces.length > 0
           ? `${base}?${params}&places=${encodeURIComponent(JSON.stringify(cachedPlaces))}`
           : `${base}?${params}`;
 
       setInjectedJs(
-        `window.SAFELIFE_DATA = ${JSON.stringify({ lat, lng, places: cachedPlaces })}; true;`
+        `window.SAFELIFE_DATA = ${JSON.stringify({ lat, lng, accuracyM, places: cachedPlaces })}; true;`
       );
       setMapUrl(url);
       void fetchPlacesFor(lat, lng);
@@ -227,13 +243,13 @@ export default function SafeMapScreen() {
 
     if (message.type === 'places-request') {
       const seed = seedRef.current;
-      if (seed) void fetchPlacesFor(seed.lat, seed.lng);
+      if (seed) void fetchPlacesFor(seed.lat, seed.lng, false, seed.accuracyM);
       return;
     }
 
     if (message.type !== 'locate-request') return;
     const manual = message.manual === true;
-    const fresh = await getFreshFix();
+    const fresh = await getPreciseFix();
     const fix = fresh ?? (!manual ? seedRef.current : null);
     if (!fix) {
       sendToMap({ type: 'locate-error', reason: 'no-fix' });
@@ -242,8 +258,9 @@ export default function SafeMapScreen() {
 
     const lat = fix.latitude;
     const lng = fix.longitude;
-    seedRef.current = { lat, lng };
-    void fetchPlacesFor(lat, lng, true);
+    const accuracyM = fix.accuracyM ?? null;
+    seedRef.current = { lat, lng, accuracyM };
+    void fetchPlacesFor(lat, lng, true, accuracyM);
   };
 
   const retry = () => {
@@ -327,4 +344,5 @@ const styles = StyleSheet.create({
   retryButton: { marginTop: 20, borderRadius: 14, backgroundColor: '#78DCE8', paddingHorizontal: 22, paddingVertical: 12 },
   retryText: { color: '#07111F', fontSize: 14, fontWeight: '700' },
 });
+
 

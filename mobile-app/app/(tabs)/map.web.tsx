@@ -18,7 +18,7 @@ import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { Theme } from '@/constants/theme';
 import { getBackendUrl } from '@/utils/backendUrl';
 import { calculateDistance } from '@/utils/escapeLogic';
-import { getFastFix, getFreshFix } from '@/utils/location';
+import { getFastPreciseFix, getPreciseFix } from '@/utils/location';
 import { fetchSafeMapPlaces, type SafeMapPlacesSource } from '@/utils/safeMapPlaces';
 
 const DEFAULT_MAP_URL = 'https://safelife-ai.vercel.app/safe-map';
@@ -82,7 +82,7 @@ export default function SafeMapScreen() {
   // check), the latest known seed (refined fixes land here), and the
   // seed the currently painted URL was built with.
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const seedRef = useRef<{ lat: number; lng: number } | null>(null);
+  const seedRef = useRef<{ lat: number; lng: number; accuracyM?: number | null } | null>(null);
   const paintedSeedRef = useRef<{ lat: number; lng: number } | null>(null);
   // Round 9: has the iframe's page finished loading (so a postMessage
   // will be heard), and a pins payload waiting for that load.
@@ -93,6 +93,7 @@ export default function SafeMapScreen() {
     places: MapPlace[];
     source: SafeMapPlacesSource;
     gen: number;
+    accuracyM?: number | null;
   } | null>(null);
   // Round 10: monotonic generation for places payloads — the iframe
   // drops any payload older than the latest it applied, so a slow
@@ -102,10 +103,12 @@ export default function SafeMapScreen() {
     lat: number,
     lng: number,
     places: MapPlace[],
-    source: SafeMapPlacesSource = 'google-places'
+    source: SafeMapPlacesSource = 'google-places',
+    accuracyM?: number | null
   ) => ({
     lat,
     lng,
+    accuracyM: accuracyM ?? null,
     places,
     source,
     gen: ++placesGenRef.current,
@@ -173,8 +176,10 @@ export default function SafeMapScreen() {
       // forwardOnLoadRef and the onload handler forwards it. A failed
       // predict leaves the old pins standing — the honest fallback,
       // not a silent re-seed to the wrong city.
-      const fast = await getFastFix((fix) => {
-        seedRef.current = { lat: fix.latitude, lng: fix.longitude };
+      const fast = await getFastPreciseFix((fix) => {
+        if (cancelled) return;
+        const accuracyM = fix.accuracyM ?? null;
+        seedRef.current = { lat: fix.latitude, lng: fix.longitude, accuracyM };
         void (async () => {
           try {
             const result = await fetchSafeMapPlaces(fix.latitude, fix.longitude);
@@ -182,7 +187,8 @@ export default function SafeMapScreen() {
               fix.latitude,
               fix.longitude,
               result.places,
-              result.source
+              result.source,
+              accuracyM
             );
             const live = iframeRef.current;
             if (live && iframeLoadedRef.current) {
@@ -209,7 +215,8 @@ export default function SafeMapScreen() {
       lat = fix.latitude;
       lng = fix.longitude;
       fixAgeMs = Date.now() - fix.timestamp;
-      seedRef.current = { lat, lng };
+      const accuracyM = fix.accuracyM ?? null;
+      seedRef.current = { lat, lng, accuracyM };
 
       // The cache is a bare array — no location, no timestamp — so it
       // can be pins fetched somewhere else entirely (1 Dec retest:
@@ -238,7 +245,9 @@ export default function SafeMapScreen() {
       }
 
       if (cancelled) return;
-      const params = `lat=${lat}&lng=${lng}${fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : ''}`;
+      const accuracyParam = accuracyM === null ? '' : `&accuracyM=${accuracyM}`;
+      const fixAgeParam = fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : '';
+      const params = `lat=${lat}&lng=${lng}${fixAgeParam}${accuracyParam}`;
       // Provenance rides with the pins: predict pins are labelled
       // 'via Google Places' by the page; cache pins stay unverified.
       const buildUrl = (pls: MapPlace[], source?: SafeMapPlacesSource) =>
@@ -269,7 +278,7 @@ export default function SafeMapScreen() {
           const result = await fetchSafeMapPlaces(lat, lng);
           if (!cancelled) {
               const fetched = result.places;
-              const payload = makePlacesPayload(lat, lng, fetched, result.source);
+              const payload = makePlacesPayload(lat, lng, fetched, result.source, accuracyM);
               const frame = iframeRef.current;
               if (frame && iframeLoadedRef.current) {
                 frame.contentWindow?.postMessage(payload, '*');
@@ -372,13 +381,18 @@ export default function SafeMapScreen() {
       // lives here. The payload carries locate:true so the page
       // recentres on the fix instead of treating it as a background
       // refine. A failed lookup answers 'locate-error' — never silence.
-      const forwardPlacesFor = (lat: number, lng: number, locate = false) => {
+      const forwardPlacesFor = (
+        lat: number,
+        lng: number,
+        locate = false,
+        accuracyM?: number | null
+      ) => {
         void (async () => {
           try {
             const result = await fetchSafeMapPlaces(lat, lng);
             frame.contentWindow?.postMessage(
               {
-                ...makePlacesPayload(lat, lng, result.places, result.source),
+                ...makePlacesPayload(lat, lng, result.places, result.source, accuracyM),
                 ...(locate ? { locate: true } : {}),
               },
               '*'
@@ -396,7 +410,7 @@ export default function SafeMapScreen() {
       };
       if (msg && msg.type === 'places-request') {
         const seed = seedRef.current;
-        if (seed) forwardPlacesFor(seed.lat, seed.lng);
+        if (seed) forwardPlacesFor(seed.lat, seed.lng, false, seed.accuracyM);
         return;
       }
       // Round 11: the sandboxed iframe cannot use geolocation, so its
@@ -406,13 +420,14 @@ export default function SafeMapScreen() {
       if (msg && msg.type === 'locate-request') {
         const seed = seedRef.current;
         if (seed && msg.manual !== true) {
-          forwardPlacesFor(seed.lat, seed.lng, true);
+          forwardPlacesFor(seed.lat, seed.lng, true, seed.accuracyM);
           return;
         }
-        void getFreshFix(8000).then((fresh) => {
+        void getPreciseFix(20_000).then((fresh) => {
           if (fresh) {
-            seedRef.current = { lat: fresh.latitude, lng: fresh.longitude };
-            forwardPlacesFor(fresh.latitude, fresh.longitude, true);
+            const accuracyM = fresh.accuracyM ?? null;
+            seedRef.current = { lat: fresh.latitude, lng: fresh.longitude, accuracyM };
+            forwardPlacesFor(fresh.latitude, fresh.longitude, true, accuracyM);
           } else {
             frame.contentWindow?.postMessage({ type: 'locate-error', reason: 'no-fix' }, '*');
           }
@@ -503,4 +518,5 @@ const styles = StyleSheet.create({
   errorTitle: { color: '#fff', fontSize: 18, fontWeight: '700' },
   errorText: { color: Theme.colors.onSurfaceVariant, marginTop: 8, textAlign: 'center', fontSize: 14 },
 });
+
 
