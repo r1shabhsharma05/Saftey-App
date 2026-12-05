@@ -16,7 +16,8 @@
 // rejects token-less requests once it is set. Both keys are the
 // owner's step - never invent a key value here.
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
+import TurnstileRetryView from './TurnstileRetryView';
 
 const TURNSTILE_SITE_KEY = process.env.EXPO_PUBLIC_TURNSTILE_SITE_KEY ?? '';
 
@@ -150,16 +151,12 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
         style={styles.slot}
       />
       {failed ? (
-        <View style={styles.errorRow}>
-          <Text style={styles.errorText}>Bot check failed to load.</Text>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => { setFailed(false); setRetryVersion((version) => version + 1); }}
-            style={styles.retryButton}
-          >
-            <Text style={styles.retryText}>Retry</Text>
-          </Pressable>
-        </View>
+        <TurnstileRetryView
+          onRetry={() => {
+            setFailed(false);
+            setRetryVersion((version) => version + 1);
+          }}
+        />
       ) : null}
     </View>
   );
