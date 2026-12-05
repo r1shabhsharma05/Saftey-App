@@ -10,7 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -44,9 +44,9 @@ try {
     '--moduleResolution', 'node',
     '--skipLibCheck',
   ], { cwd: root, stdio: 'pipe' });
-  const { startVoiceListener } = await import(join(out, 'voiceListener.js'));
+  const { startVoiceListener } = await import(pathToFileURL(join(out, 'voiceListener.js')).href);
 
-  // 1. No native module (Expo Go) → unavailable, never throws.
+  // 1. No native module (Expo Go) â†’ unavailable, never throws.
   {
     const statuses = [];
     const stop = startVoiceListener(
@@ -57,7 +57,7 @@ try {
     stop();
   }
 
-  // 2. Permission denied → denied, recognizer never started.
+  // 2. Permission denied â†’ denied, recognizer never started.
   {
     const fake = fakeModule({ granted: false });
     const statuses = [];
@@ -71,7 +71,7 @@ try {
     stop();
   }
 
-  // 3. Granted → listening; "help" alone arms, second "help" fires once.
+  // 3. Granted â†’ listening; "help" alone arms, second "help" fires once.
   {
     const fake = fakeModule();
     const statuses = [];
@@ -107,3 +107,4 @@ try {
 } finally {
   rmSync(out, { recursive: true, force: true });
 }
+
