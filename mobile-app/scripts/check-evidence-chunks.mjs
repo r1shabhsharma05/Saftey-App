@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,9 +31,9 @@ try {
     pendingChunks,
     chunkBackoffMs,
     isValidEvidencePath,
-  } = await import(join(out, 'evidenceChunks.js'));
+  } = await import(pathToFileURL(join(out, 'evidenceChunks.js')).href);
 
-  // 5 s segments — the S4 loss bound.
+  // 5 s segments â€” the S4 loss bound.
   assert.equal(EVIDENCE_CHUNK_MS, 5000);
 
   // Naming: audio is .m4a, video follows the recorded file (.mp4
@@ -59,14 +59,14 @@ try {
   ];
   assert.deepEqual(pendingChunks(chunks, now).map((c) => c.index), [0, 1]);
 
-  // Backoff: 30 s → 2 m → 5 m → 15 m, capped.
+  // Backoff: 30 s â†’ 2 m â†’ 5 m â†’ 15 m, capped.
   assert.equal(chunkBackoffMs(1), 30000);
   assert.equal(chunkBackoffMs(2), 120000);
   assert.equal(chunkBackoffMs(3), 300000);
   assert.equal(chunkBackoffMs(4), 900000);
   assert.equal(chunkBackoffMs(99), 900000);
 
-  // Path validation: exact match only — traversal and cross-alert
+  // Path validation: exact match only â€” traversal and cross-alert
   // paths never pass, wrong kind/index/extension never pass.
   assert.equal(isValidEvidencePath('alert-1/audio-0000.m4a', 'alert-1', 'audio', 0), true);
   assert.equal(isValidEvidencePath('alert-1/video-0003.mov', 'alert-1', 'video', 3), true);
@@ -78,7 +78,8 @@ try {
   assert.equal(isValidEvidencePath('alert-1/audio-0000.m4a/extra', 'alert-1', 'audio', 0), false);
   assert.equal(isValidEvidencePath('alert-1/audio-0000.m4a', '', 'audio', 0), false);
 
-  console.log('ok — evidence chunks: 5 s naming, per-kind resume indexes, backoff, path validation');
+  console.log('ok â€” evidence chunks: 5 s naming, per-kind resume indexes, backoff, path validation');
 } finally {
   rmSync(out, { recursive: true, force: true });
 }
+
