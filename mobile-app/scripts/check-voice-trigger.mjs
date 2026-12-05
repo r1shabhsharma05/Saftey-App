@@ -9,8 +9,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { loadCompiledModule } from './loadCompiledModule.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = mkdtempSync(join(tmpdir(), 'safelife-voice-trigger-'));
@@ -25,7 +26,7 @@ try {
   ], { cwd: root, stdio: 'pipe' });
   // Single-file compile: tsc's common root is utils/ itself, so the
   // output lands at out/voiceTrigger.js, not out/utils/voiceTrigger.js.
-  const { countHelpWords, createVoiceTriggerDetector } = await import(pathToFileURL(join(out, 'voiceTrigger.js')).href);
+  const { countHelpWords, createVoiceTriggerDetector } = await loadCompiledModule(join(out, 'voiceTrigger.js'));
 
   // Word-boundary counting: "helpful"/"helping"/"helped" score 0.
   assert.equal(countHelpWords('help help'), 2);
