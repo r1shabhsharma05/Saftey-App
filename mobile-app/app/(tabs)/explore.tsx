@@ -61,6 +61,13 @@ import StatusPill from '../../components/ui/StatusPill';
 import SectionHeader from '../../components/ui/SectionHeader';
 import { fetchAuditEvents, type AuditLogResult } from '../../utils/auditLog';
 
+const AUDIT_LOG_FAILURE_COPY = {
+  'not-configured': 'Audit log unavailable — Supabase not configured.',
+  unauthorized: 'Audit log unavailable — sign-in required.',
+  forbidden: 'Audit log unavailable — admin access required.',
+  unreachable: 'Audit log unavailable — backend unreachable.',
+} as const;
+
 export default function PremiumProfileScreen() {
   const router = useRouter();
   const [loading, setLoading] = useState(true);
@@ -564,13 +571,7 @@ export default function PremiumProfileScreen() {
             <Text style={styles.auditNote}>Loading audit log…</Text>
           ) : !auditLog.ok ? (
             <Text style={styles.auditNote}>
-              {auditLog.reason === 'not-configured'
-                ? 'Audit log unavailable — Supabase not configured.'
-                : auditLog.reason === 'unauthorized'
-                  ? 'Audit log unavailable — sign-in required.'
-                  : auditLog.reason === 'forbidden'
-                  ? 'Audit log unavailable — admin access required.'
-                  : 'Audit log unavailable — backend unreachable.'}
+              {AUDIT_LOG_FAILURE_COPY[auditLog.reason]}
             </Text>
           ) : auditLog.events.length === 0 ? (
             <Text style={styles.auditNote}>No audit events yet.</Text>
