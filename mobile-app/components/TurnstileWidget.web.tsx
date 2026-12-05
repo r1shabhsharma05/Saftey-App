@@ -1,20 +1,20 @@
 // H1/H3: WEB branch of the Turnstile widget. The native branch
 // renders Turnstile inside a react-native-webview WebView, which is
 // unsupported on web ("React Native WebView does not support this
-// platform") â€” so on web the script loads directly into the page
+// platform") - so on web the script loads directly into the page
 // and the challenge renders into a plain DOM element. Same props
 // and token contract as TurnstileWidget.tsx; Expo/Metro picks this
 // file for web builds automatically (*.web.tsx). It does NOT import
-// the native widget â€” that would pull react-native-webview into the
+// the native widget - that would pull react-native-webview into the
 // web bundle. All window/document access is inside useEffect, so
 // the Node static render is safe.
 //
-// Config: EXPO_PUBLIC_TURNSTILE_SITE_KEY (public site key â€” safe to
+// Config: EXPO_PUBLIC_TURNSTILE_SITE_KEY (public site key - safe to
 // ship in the bundle). With no site key the widget renders a quiet
-// notice and reports no token, and the calls proceed without one â€”
+// notice and reports no token, and the calls proceed without one -
 // the server fails open while TURNSTILE_SECRET_KEY is unset, and
 // rejects token-less requests once it is set. Both keys are the
-// owner's step â€” never invent a key value here.
+// owner's step - never invent a key value here.
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
@@ -30,7 +30,7 @@ export interface TurnstileWidgetHandle {
 
 interface TurnstileWidgetProps {
   /** Called with a fresh token when the challenge solves, and with
-   * null when the token expires / the widget errors â€” the parent
+   * null when the token expires / the widget errors - the parent
    * must not reuse a nulled token. */
   onToken: (token: string | null) => void;
 }
@@ -69,7 +69,7 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
       try {
         window.turnstile?.reset?.(widgetIdRef.current);
       } catch {
-        // Reset is best-effort â€” a stale token is still never
+        // Reset is best-effort - a stale token is still never
         // reused, because the parent cleared it above.
       }
     },
@@ -105,7 +105,7 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
       script.src = SCRIPT_SRC;
       script.async = true;
       script.defer = true;
-      // L-16: no SRI hash on this script on purpose â€” Cloudflare
+      // L-16: no SRI hash on this script on purpose - Cloudflare
       // publishes no stable hash for api.js (the file changes
       // without versioning), so any hash here would be faked and
       // would break the widget on the next Cloudflare deploy
@@ -125,14 +125,14 @@ const TurnstileWidget = forwardRef<TurnstileWidgetHandle, TurnstileWidgetProps>(
         try {
           window.turnstile?.remove?.(widgetIdRef.current);
         } catch {
-          // Removal is cleanup-only â€” a leftover widget is harmless.
+          // Removal is cleanup-only - a leftover widget is harmless.
         }
       }
     };
   }, [retryVersion]);
 
   if (!TURNSTILE_SITE_KEY) {
-    // Unconfigured: no key, no challenge â€” the calls proceed
+    // Unconfigured: no key, no challenge - the calls proceed
     // token-less and the server decides (see header note).
     return (
       <View style={styles.notice}>
