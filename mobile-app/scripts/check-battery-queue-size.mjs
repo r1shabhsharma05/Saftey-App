@@ -10,8 +10,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { loadCompiledModule } from './loadCompiledModule.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = mkdtempSync(join(tmpdir(), 'safelife-battery-queue-'));
@@ -25,7 +26,7 @@ try {
     '--moduleResolution', 'node',
     '--skipLibCheck',
   ], { cwd: root, stdio: 'pipe' });
-  const { buildQueuedBatteryAlertPayload } = await import(pathToFileURL(join(out, 'utils', 'batteryAlerts.js')).href);
+  const { buildQueuedBatteryAlertPayload } = await loadCompiledModule(join(out, 'utils', 'batteryAlerts.js'));
 
   // Worst case: 10 contacts with absurdly long names/phones, a long
   // user name/phone, and a 'final' burst naming a long alertId.
