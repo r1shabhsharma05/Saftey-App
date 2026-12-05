@@ -377,8 +377,8 @@
         });
       }
       map.on('click', 'safelife-places-circles', function (event) {
-        var feature = event.features && event.features[0];
-        if (!feature || !feature.properties) return;
+        var feature = event.features?.[0];
+        if (!feature?.properties) return;
         var selected = state.places.find(function (place) { return String(place.id) === String(feature.properties.id); });
         if (selected) { userSelected = true; selectPlace(selected); }
       });
@@ -400,7 +400,7 @@
         type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [userLng, userLat] }
       }] : [];
       map.getSource('safelife-user').setData({ type: 'FeatureCollection', features: userFeatures });
-      var routeCoords = state.showRoute && state.route && state.route.geometry && state.route.geometry.coordinates;
+      var routeCoords = state.showRoute && state.route?.geometry?.coordinates;
       var routeFeatures = routeCoords && routeCoords.length >= 2 ? [{
         type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: routeCoords }
       }] : [];
@@ -503,6 +503,7 @@
           staticDirty = true;
           renderLayers();
         } catch (error) {
+          // Deck.gl is optional; keep the loaded MapLibre base map usable.
           overlay = null;
           document.getElementById('status').textContent = '3D layer unavailable - showing the standard map';
         }
@@ -923,7 +924,7 @@
           // Round 10: a failed refresh never overwrites the live
           // status while pins are on screen - and when there is
           // nothing to show, name the reason the fetch chain knows.
-          if (!cached && state.places.length === 0) document.getElementById('status').textContent = 'Safe places unavailable - ' + (e && e.message ? e.message : 'check connection');
+          if (!cached && state.places.length === 0) document.getElementById('status').textContent = 'Safe places unavailable - ' + (e?.message || 'check connection');
         });
     }
 
@@ -978,7 +979,9 @@
           locateBtn.classList.remove('maplibregl-ctrl-geolocate-waiting');
           // Round 11: name the real reason (1 denied / 2 unavailable /
           // 3 timeout) instead of the same line for all three.
-          if (manual || input.source === 'default') document.getElementById('status').textContent = 'Could not confirm your location - ' + (e && e.code === 1 ? 'location denied in this browser' : e && e.code === 3 ? 'location timed out' : 'location unavailable');
+          var failure = e?.code === 1 ? 'location denied in this browser' : 'location unavailable';
+          if (e?.code === 3) failure = 'location timed out';
+          if (manual || input.source === 'default') document.getElementById('status').textContent = 'Could not confirm your location - ' + failure;
         },
         { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
       );
@@ -1039,7 +1042,7 @@
   function initSafe() {
     try { init(); }
     catch (err) {
-      showError('Couldn't start the map' + (err && err.message ? ' - ' + err.message : '') + '. Try again.');
+      showError('Couldn\'t start the map' + (err?.message ? ' - ' + err.message : '') + '. Try again.');
     }
   }
 
