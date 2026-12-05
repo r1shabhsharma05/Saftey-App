@@ -9,8 +9,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { loadCompiledModule } from './loadCompiledModule.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = mkdtempSync(join(tmpdir(), 'safelife-shake-trigger-'));
@@ -25,7 +26,7 @@ try {
   ], { cwd: root, stdio: 'pipe' });
   // Single-file compile: tsc's common root is utils/ itself, so the
   // output lands at out/shakeTrigger.js, not out/utils/shakeTrigger.js.
-  const { createShakeDetector } = await import(pathToFileURL(join(out, 'shakeTrigger.js')).href);
+  const { createShakeDetector } = await loadCompiledModule(join(out, 'shakeTrigger.js'));
 
   // Fake clock + helpers: rest is (0, 0, 1) â€” gravity only, ~1g.
   let now = 1000000;
