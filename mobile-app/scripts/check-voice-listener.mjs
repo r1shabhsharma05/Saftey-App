@@ -10,8 +10,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { loadCompiledModule } from './loadCompiledModule.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = mkdtempSync(join(tmpdir(), 'safelife-voice-listener-'));
@@ -44,7 +45,7 @@ try {
     '--moduleResolution', 'node',
     '--skipLibCheck',
   ], { cwd: root, stdio: 'pipe' });
-  const { startVoiceListener } = await import(pathToFileURL(join(out, 'voiceListener.js')).href);
+  const { startVoiceListener } = await loadCompiledModule(join(out, 'voiceListener.js'));
 
   // 1. No native module (Expo Go) â†’ unavailable, never throws.
   {
