@@ -246,7 +246,8 @@ export default function SafeMapScreen() {
 
       if (cancelled) return;
       const accuracyParam = accuracyM === null ? '' : `&accuracyM=${accuracyM}`;
-      const params = `lat=${lat}&lng=${lng}${fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : ''}${accuracyParam}`;
+      const fixAgeParam = fixAgeMs >= 0 ? `&fixAgeMs=${fixAgeMs}` : '';
+      const params = `lat=${lat}&lng=${lng}${fixAgeParam}${accuracyParam}`;
       // Provenance rides with the pins: predict pins are labelled
       // 'via Google Places' by the page; cache pins stay unverified.
       const buildUrl = (pls: MapPlace[], source?: SafeMapPlacesSource) =>

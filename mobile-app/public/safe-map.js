@@ -54,7 +54,7 @@
   function normalizeAccuracyM(value) {
     if (value === null || value === undefined || value === '') return null;
     var accuracy = Number(value);
-    return isFinite(accuracy) && accuracy >= 0 && accuracy <= 100000 ? accuracy : null;
+    return Number.isFinite(accuracy) && accuracy >= 0 && accuracy <= 100000 ? accuracy : null;
   }
 
   function showError(msg) {
@@ -95,7 +95,7 @@
     try {
       var q = new URLSearchParams(location.search);
       var lat = parseFloat(q.get('lat')), lng = parseFloat(q.get('lng'));
-      if (isFinite(lat) && isFinite(lng)) {
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
         var places = null;
         if (q.get('places')) {
           try { places = validatePlaces(JSON.parse(decodeURIComponent(q.get('places')))); }
@@ -110,7 +110,7 @@
         return {
           lat: lat, lng: lng, accuracyM: normalizeAccuracyM(q.get('accuracyM')),
           places: places, source: 'params',
-          fixAgeMs: (isFinite(fixAge) && fixAge >= 0) ? fixAge : -1,
+          fixAgeMs: (Number.isFinite(fixAge) && fixAge >= 0) ? fixAge : -1,
           placesSource: ps === 'google-places' || ps === 'overpass' ? ps : null
         };
       }
@@ -234,6 +234,35 @@
         throw new Error('No route');
       });
   }
+
+  function accuracyCircleFeature(lat, lng, radiusM) {
+    var radius = Math.min(radiusM, 50000);
+    var earthRadiusM = 6371008.8;
+    var angularDistance = radius / earthRadiusM;
+    var lat1 = lat * Math.PI / 180;
+    var lng1 = lng * Math.PI / 180;
+    var points = [];
+    var steps = 48;
+    for (var i = 0; i <= steps; i++) {
+      // Reverse bearing order to keep the GeoJSON exterior ring counterclockwise.
+      var bearing = -i * 2 * Math.PI / steps;
+      var lat2 = Math.asin(
+        Math.sin(lat1) * Math.cos(angularDistance) +
+        Math.cos(lat1) * Math.sin(angularDistance) * Math.cos(bearing)
+      );
+      var lng2 = lng1 + Math.atan2(
+        Math.sin(bearing) * Math.sin(angularDistance) * Math.cos(lat1),
+        Math.cos(angularDistance) - Math.sin(lat1) * Math.sin(lat2)
+      );
+      points.push([lng2 * 180 / Math.PI, lat2 * 180 / Math.PI]);
+    }
+    return {
+      type: 'Feature',
+      properties: { accuracyM: radiusM },
+      geometry: { type: 'Polygon', coordinates: [points] }
+    };
+  }
+
 
   function init() {
     if (typeof maplibregl === 'undefined') {
@@ -365,33 +394,6 @@
     var staticLayers = null;
     var staticDirty = true;
 
-    function accuracyCircleFeature(lat, lng, radiusM) {
-      var radius = Math.min(radiusM, 50000);
-      var earthRadiusM = 6371008.8;
-      var angularDistance = radius / earthRadiusM;
-      var lat1 = lat * Math.PI / 180;
-      var lng1 = lng * Math.PI / 180;
-      var points = [];
-      var steps = 48;
-      for (var i = 0; i <= steps; i++) {
-        // Reverse bearing order to keep the GeoJSON exterior ring counterclockwise.
-        var bearing = -i * 2 * Math.PI / steps;
-        var lat2 = Math.asin(
-          Math.sin(lat1) * Math.cos(angularDistance) +
-          Math.cos(lat1) * Math.sin(angularDistance) * Math.cos(bearing)
-        );
-        var lng2 = lng1 + Math.atan2(
-          Math.sin(bearing) * Math.sin(angularDistance) * Math.cos(lat1),
-          Math.cos(angularDistance) - Math.sin(lat1) * Math.sin(lat2)
-        );
-        points.push([lng2 * 180 / Math.PI, lat2 * 180 / Math.PI]);
-      }
-      return {
-        type: 'Feature',
-        properties: { accuracyM: radiusM },
-        geometry: { type: 'Polygon', coordinates: [points] }
-      };
-    }
 
     function ensureMapLibreLayers() {
       if (!map.getSource('safelife-places')) {

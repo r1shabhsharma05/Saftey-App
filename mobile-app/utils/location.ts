@@ -112,15 +112,23 @@ export const getLastKnownFix = async (): Promise<CachedFix | null> => {
   }
 };
 
-/** Awaited fresh fix, Balanced accuracy, short timeout. Concurrent callers share one GPS request. */
-export const getFreshFix = (timeoutMs = FRESH_TIMEOUT_MS): Promise<CachedFix | null> => {
-  if (freshFixInFlight) return freshFixInFlight;
+type LocationAccuracy = Location.Accuracy.Balanced | Location.Accuracy.Highest;
+type InFlightFix = Promise<CachedFix | null> | null;
+
+const requestCurrentFix = (
+  accuracy: LocationAccuracy,
+  timeoutMs: number,
+  getInFlight: () => InFlightFix,
+  setInFlight: (request: InFlightFix) => void
+): Promise<CachedFix | null> => {
+  const active = getInFlight();
+  if (active) return active;
 
   const request = (async (): Promise<CachedFix | null> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const fresh = await Promise.race([
-        Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+        Location.getCurrentPositionAsync({ accuracy }),
         new Promise<null>((resolve) => {
           timer = setTimeout(() => resolve(null), timeoutMs);
         }),
@@ -141,49 +149,31 @@ export const getFreshFix = (timeoutMs = FRESH_TIMEOUT_MS): Promise<CachedFix | n
     }
   })();
 
-  freshFixInFlight = request;
+  setInFlight(request);
   void request.finally(() => {
-    if (freshFixInFlight === request) freshFixInFlight = null;
+    if (getInFlight() === request) setInFlight(null);
   });
   return request;
 };
+
+/** Awaited fresh fix, Balanced accuracy, short timeout. Concurrent callers share one GPS request. */
+export const getFreshFix = (timeoutMs = FRESH_TIMEOUT_MS): Promise<CachedFix | null> =>
+  requestCurrentFix(
+    Location.Accuracy.Balanced,
+    timeoutMs,
+    () => freshFixInFlight,
+    (request) => { freshFixInFlight = request; }
+  );
 
 /** A one-shot highest-accuracy fix for an explicit map locate action.
  * Unlike the balanced background fix, this may take longer while GPS locks. */
-export const getPreciseFix = (timeoutMs = 20_000): Promise<CachedFix | null> => {
-  if (preciseFixInFlight) return preciseFixInFlight;
-
-  const request = (async (): Promise<CachedFix | null> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const fresh = await Promise.race([
-        Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Highest }),
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), timeoutMs);
-        }),
-      ]);
-      if (!fresh) return null;
-      const fix: CachedFix = {
-        latitude: fresh.coords.latitude,
-        longitude: fresh.coords.longitude,
-        timestamp: Date.now(),
-        accuracyM: readAccuracyM(fresh.coords.accuracy),
-      };
-      await cacheFix(fix);
-      return fix;
-    } catch {
-      return null;
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  })();
-
-  preciseFixInFlight = request;
-  void request.finally(() => {
-    if (preciseFixInFlight === request) preciseFixInFlight = null;
-  });
-  return request;
-};
+export const getPreciseFix = (timeoutMs = 20_000): Promise<CachedFix | null> =>
+  requestCurrentFix(
+    Location.Accuracy.Highest,
+    timeoutMs,
+    () => preciseFixInFlight,
+    (request) => { preciseFixInFlight = request; }
+  );
 
 /** Fire-and-forget refine: fresh fix in the background, cached on arrival.
  * The optional callback hands the fresh fix to the caller too — the
@@ -196,23 +186,25 @@ export const refineFixInBackground = (onFix?: (fix: CachedFix) => void): void =>
   });
 };
 
-/** Cache-first: instant fix now, fresh fix refining behind it. */
-export const getFastFix = async (onFreshFix?: (fix: CachedFix) => void): Promise<CachedFix | null> => {
-  const cached = (await readCachedFix()) ?? (await getLastKnownFix());
-  refineFixInBackground(onFreshFix);
-  return cached;
-};
-
-/** Cache-first map seed, refined with the best current fix in the background. */
-export const getFastPreciseFix = async (
-  onPreciseFix?: (fix: CachedFix) => void
+const getFastFixUsing = async (
+  refresh: () => Promise<CachedFix | null>,
+  onFix?: (fix: CachedFix) => void
 ): Promise<CachedFix | null> => {
   const cached = (await readCachedFix()) ?? (await getLastKnownFix());
-  void getPreciseFix().then((fix) => {
-    if (fix) onPreciseFix?.(fix);
+  void refresh().then((fix) => {
+    if (fix) onFix?.(fix);
   });
   return cached;
 };
+
+/** Cache-first: instant fix now, fresh fix refining behind it. */
+export const getFastFix = (onFreshFix?: (fix: CachedFix) => void): Promise<CachedFix | null> =>
+  getFastFixUsing(getFreshFix, onFreshFix);
+
+/** Cache-first map seed, refined with the best current fix in the background. */
+export const getFastPreciseFix = (
+  onPreciseFix?: (fix: CachedFix) => void
+): Promise<CachedFix | null> => getFastFixUsing(getPreciseFix, onPreciseFix);
 
 /** For guardian pins: a fix fresh enough to send as live (<= 2 min).
  * Returns null rather than a stale pin. */
