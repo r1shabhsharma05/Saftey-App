@@ -27,10 +27,18 @@
   function validCoords(lat, lng) {
     return isFinite(lat) && isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
   }
+  function toCoordinate(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value !== 'string') return null;
+    var text = value.trim();
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) return null;
+    var number = Number(text);
+    return Number.isFinite(number) ? number : null;
+  }
   function validatePlace(p) {
     if (!p || typeof p !== 'object') return null;
-    var lat = Number(p.lat), lng = Number(p.lng);
-    if (!validCoords(lat, lng)) return null;
+    var lat = toCoordinate(p.lat), lng = toCoordinate(p.lng);
+    if (lat === null || lng === null || !validCoords(lat, lng)) return null;
     var category = typeof p.category === 'string' && VALID_CATEGORIES[p.category] ? p.category : 'other';
     var name = typeof p.name === 'string' && p.name.trim()
       ? p.name.trim()
@@ -80,9 +88,9 @@
   // triggers a browser-geolocation attempt for the user's real position.
   function readInput() {
     var injected = window.SAFELIFE_DATA || null;
-    if (injected && isFinite(Number(injected.lat)) && isFinite(Number(injected.lng))) {
-      var injLat = Number(injected.lat), injLng = Number(injected.lng);
-      if (validCoords(injLat, injLng)) {
+    var injLat = injected ? toCoordinate(injected.lat) : null;
+    var injLng = injected ? toCoordinate(injected.lng) : null;
+    if (injected && injLat !== null && injLng !== null && validCoords(injLat, injLng)) {
         // Provenance from the parent (M-01: allowlist - only the exact
         // 'google-places' value is trusted; anything else stays unverified).
         var injSrc = injected.source === 'google-places' ? 'google-places' : null;
@@ -90,12 +98,11 @@
           lat: injLat, lng: injLng, accuracyM: normalizeAccuracyM(injected.accuracyM),
           places: validatePlaces(injected.places), source: 'data', placesSource: injSrc
         };
-      }
     }
     try {
       var q = new URLSearchParams(location.search);
-      var lat = parseFloat(q.get('lat')), lng = parseFloat(q.get('lng'));
-      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      var lat = toCoordinate(q.get('lat')), lng = toCoordinate(q.get('lng'));
+      if (lat !== null && lng !== null && validCoords(lat, lng)) {
         var places = null;
         if (q.get('places')) {
           try { places = validatePlaces(JSON.parse(decodeURIComponent(q.get('places')))); }
@@ -156,10 +163,12 @@
       else if (tourism.indexOf('hostel') !== -1 || name.indexOf('hostel') !== -1) category = 'hostel';
       else if (amenity.indexOf('mall') !== -1 || amenity.indexOf('cafe') !== -1 || shop !== '') category = 'crowd';
       return {
-        id: el.id, lat: el.lat || (el.center && el.center.lat), lng: el.lon || (el.center && el.center.lon),
+        id: el.id,
+        lat: typeof el.lat === 'number' ? el.lat : (el.center && el.center.lat),
+        lng: typeof el.lon === 'number' ? el.lon : (el.center && el.center.lon),
         name: (el.tags && el.tags.name) || category.toUpperCase(), category: category
       };
-    }).filter(function (p) { return p.lat && p.lng; });
+    }).filter(function (p) { return validCoords(p.lat, p.lng); });
   }
 
   // Places cache (repeat loads show columns instantly while the background
@@ -205,9 +214,9 @@
         throw new Error('Places prediction empty' + (data && data.reason ? ': ' + data.reason : ''));
       });
     chain = chain.catch(function () {
-      return fetchWithTimeout(BACKEND_URL + '/safe-places?lat=' + lat + '&lng=' + lng, 25000)
+      return fetchWithTimeout(BACKEND_URL + '/safe-places?lat=' + lat + '&lng=' + lng, 29000)
         .then(function (data) {
-          placesSource = 'overpass';
+          placesSource = data && data.provider === 'google-places' ? 'google-places' : 'overpass';
           cachedAgeMs = null;
           // Backend proxy returns the raw Overpass shape ({ elements });
           // a { success: false } body is a failed lookup, not places.

@@ -25,6 +25,8 @@ const { scorePlace, categoryFromTags } = require("./safetyScore");
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_TTL_SEC = 300;
+const OVERPASS_QUERY_TIMEOUT_SEC = 6;
+const OVERPASS_REQUEST_TIMEOUT_MS = 6000;
 // (L3) A grid cell is ~100 m; 1000 cells is a generous working set for
 // one instance, and the Map must not grow without bound behind an
 // unauthenticated route. Insertion order is recency: a hit re-inserts
@@ -236,7 +238,7 @@ const lookupSafePlaces = async (lat, lng, options = {}) => {
     };
   }
   const query =
-    `[out:json][timeout:25];(nwr["amenity"="police"](around:20000,${lat},${lng});` +
+    `[out:json][timeout:${OVERPASS_QUERY_TIMEOUT_SEC}];(nwr["amenity"="police"](around:20000,${lat},${lng});` +
     `nwr["amenity"~"hospital|clinic|mall|cafe|bank|pharmacy|university|college"](around:10000,${lat},${lng});` +
     `nwr["tourism"~"hostel|hotel"](around:10000,${lat},${lng});` +
     `nwr["shop"~"mall|supermarket|department_store"](around:10000,${lat},${lng}););out center 200;`;
@@ -253,7 +255,7 @@ const lookupSafePlaces = async (lat, lng, options = {}) => {
   const fetchMirror = async (base) => {
     const resp = await axios.get(base, {
       params: { data: query },
-      timeout: 20000,
+      timeout: OVERPASS_REQUEST_TIMEOUT_MS,
       headers: {
         "User-Agent": "SafeLifeAI/1.0 (personal safety app)",
         Accept: "application/json",
@@ -316,3 +318,4 @@ const getCacheStats = () => ({
 });
 
 module.exports = { lookupSafePlaces, getCacheStats, isOpenNow, haversineKm };
+
