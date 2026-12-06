@@ -797,7 +797,7 @@
         map.fitBounds(
           [[Math.min.apply(null, lons), Math.min.apply(null, lats)],
            [Math.max.apply(null, lons), Math.max.apply(null, lats)]],
-          { padding: 60, maxZoom: 15, duration: 1200 }
+          { padding: getMapFitPadding(), maxZoom: 15, duration: 1200 }
         );
       }
       return routed;
@@ -820,6 +820,44 @@
     // set a route - so Navigate redrew the stale line), and the fit
     // runs on the fresh geometry in loadRoute's .then(). Round 10: no
     // route, no fit - fitToRoute returns early without road geometry.
+    // Fit the camera into the part of the map that the fixed overlays do not cover.
+    // This keeps both the user's GPS dot and route endpoints above the safe-place card.
+    function getMapFitPadding() {
+      var mapRect = map.getContainer().getBoundingClientRect();
+      var width = Math.max(1, mapRect.width || window.innerWidth || 1);
+      var height = Math.max(1, mapRect.height || window.innerHeight || 1);
+      var edge = Math.max(16, Math.round(Math.min(width, height) * 0.035));
+      var maxInset = Math.max(edge, Math.floor(Math.min(width, height) * 0.45));
+      var topbar = document.querySelector('.topbar');
+      var card = document.getElementById('safeCard');
+      var legend = document.getElementById('legend');
+      var top = topbar && topbar.offsetHeight
+        ? Math.ceil(topbar.getBoundingClientRect().bottom - mapRect.top + edge)
+        : edge;
+      var bottom = card && !card.classList.contains('hidden') && card.offsetHeight
+        ? Math.ceil(mapRect.bottom - card.getBoundingClientRect().top + edge)
+        : edge;
+      var right = edge;
+      if (legend && !legend.classList.contains('hidden') && legend.offsetWidth) {
+        right = Math.ceil(mapRect.right - legend.getBoundingClientRect().left + edge);
+      }
+      top = Math.max(edge, Math.min(maxInset, top));
+      bottom = Math.max(edge, Math.min(maxInset, bottom));
+      right = Math.max(edge, Math.min(Math.floor(width * 0.45), right));
+
+      // Leave a usable map window on short phone screens. Reduce the
+      // bottom inset first because it is the largest overlay.
+      var minViewport = Math.max(48, Math.min(96, Math.floor(height * 0.24)));
+      var maxVerticalPadding = Math.max(edge * 2, height - minViewport);
+      if (top + bottom > maxVerticalPadding) {
+        bottom = Math.max(edge, maxVerticalPadding - top);
+      }
+      if (top + bottom > maxVerticalPadding) {
+        top = Math.max(edge, maxVerticalPadding - bottom);
+      }
+      return { top: top, right: right, bottom: bottom, left: edge };
+    }
+
     function fitToRoute(place) {
       // Round 10: fit only on confirmed road geometry - never on a
       // fallback segment (there is none any more: no route = no fit).
@@ -834,7 +872,7 @@
       map.fitBounds(
         [[Math.min.apply(null, lons), Math.min.apply(null, lats)],
          [Math.max.apply(null, lons), Math.max.apply(null, lats)]],
-        { padding: 80, maxZoom: 16, duration: 800 }
+        { padding: getMapFitPadding(), maxZoom: 16, duration: 800 }
       );
     }
     function showRouteToSelected() {
