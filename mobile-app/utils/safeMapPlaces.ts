@@ -149,7 +149,7 @@ export async function fetchSafeMapPlaces(
   lat: number,
   lng: number,
   predictTimeoutMs = 15_000,
-  overpassTimeoutMs = 20_000
+  overpassTimeoutMs = 29_000
 ): Promise<SafeMapPlacesResult> {
   if (!validCoords(lat, lng)) throw new Error('Invalid map coordinates');
   const base = getBackendUrl();
@@ -166,6 +166,7 @@ export async function fetchSafeMapPlaces(
   const result = await getJson(`${base}/safe-places?${query}`, overpassTimeoutMs);
   const places = parseOverpassPlaces(result);
   if (places.length === 0) throw new Error('No nearby safe places were returned');
-  return { places, source: 'overpass' };
+  const provider = (result as { provider?: unknown })?.provider;
+  return { places, source: provider === 'google-places' ? 'google-places' : 'overpass' };
 }
 

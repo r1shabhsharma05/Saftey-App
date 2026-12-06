@@ -14,6 +14,7 @@ const {
   getCacheStats,
 } = require("../services/safePlaces");
 const { _setRedisTransport } = require("../services/redis");
+const { _resetPredictCache, _resetPlacesBudget } = require("../services/placesPrediction");
 const safePlacesRouter = require("../routes/safePlaces");
 
 const withEnv = async (overrides, fn) => {
@@ -127,6 +128,35 @@ const stubTransport = (handler) => {
   return calls;
 };
 
+const stubGooglePlaces = () => {
+  const originalFetch = global.fetch;
+  global.fetch = async (url, options = {}) => {
+    if (String(url) !== "https://places.googleapis.com/v1/places:searchNearby") {
+      return originalFetch(url, options);
+    }
+    const request = JSON.parse(options.body);
+    const type = request.includedTypes[0];
+    const center = request.locationRestriction.circle.center;
+    const offset = type === "police" ? 0 : type === "hospital" ? 0.001 : type === "fire_station" ? 0.002 : 0.003;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        places: [{
+          id: `google-${type}`,
+          displayName: { text: `${type} fallback` },
+          location: { latitude: center.latitude + offset, longitude: center.longitude + offset },
+          types: [type],
+          rating: 4.4,
+          businessStatus: "OPERATIONAL",
+          currentOpeningHours: { openNow: type !== "pharmacy" },
+        }],
+      }),
+    };
+  };
+  return () => { global.fetch = originalFetch; };
+};
+
 const rawPlaces = () => ({
   elements: [
     {
@@ -219,6 +249,27 @@ test("Upstash hit serves without touching Overpass, then populates memory", asyn
   });
 });
 
+test("Overpass requests use the bounded query and transport timeout", async () => {
+  await withEnv(CONFIGURED, async () => {
+    stubTransport(() => null);
+    const originalAxiosGet = axios.get;
+    const requests = [];
+    axios.get = async (url, config) => {
+      requests.push({ url, config });
+      return { data: rawPlaces() };
+    };
+    try {
+      const result = await lookupSafePlaces(38.123, -119.456, { now: MON_10, timeZone: TZ });
+      assert.equal(result.source, "live");
+      assert.equal(requests.length, 4, "all Overpass mirrors race in parallel");
+      assert.ok(requests.every(({ config }) => config.timeout === 6000));
+      assert.ok(requests.every(({ config }) => config.params.data.includes("[timeout:6]")));
+    } finally {
+      axios.get = originalAxiosGet;
+    }
+  });
+});
+
 test("Upstash down degrades to a live fetch, never an error", async () => {
   await withEnv(CONFIGURED, async () => {
     stubTransport(() => {
@@ -294,6 +345,62 @@ test("all mirrors failing with no cache throws 502", async () => {
   });
 });
 
+test("safe-places route falls back to Google Places when every Overpass mirror fails", async () => {
+  await withEnv({ ...CONFIGURED, GOOGLE_PLACES_API_KEY: "test-google-key" }, async () => {
+    stubTransport(() => null);
+    const originalAxiosGet = axios.get;
+    axios.get = async () => { throw new Error("Overpass mirrors unavailable"); };
+    const restoreFetch = stubGooglePlaces();
+    _resetPredictCache();
+    _resetPlacesBudget();
+    const app = express();
+    app.use(safePlacesRouter);
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      const response = await fetch(`${base}/safe-places?lat=44.321&lng=-72.123`);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("x-safeplaces-source"), "google-places");
+      const body = await response.json();
+      assert.equal(body.provider, "google-places");
+      assert.equal(body.elements.length, 4);
+      assert.ok(body.elements.some((place) => place.tags.amenity === "police"));
+
+      const openResponse = await fetch(`${base}/safe-places?lat=44.321&lng=-72.123&openNow=1`);
+      assert.equal(openResponse.status, 200);
+      const openBody = await openResponse.json();
+      assert.ok(openBody.elements.every((place) => place.openNow !== false));
+      assert.ok(!openBody.elements.some((place) => place.tags.amenity === "pharmacy"));
+    } finally {
+      restoreFetch();
+      axios.get = originalAxiosGet;
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+test("safe-places route stays explicit when Overpass and Google Places are unavailable", async () => {
+  await withEnv({ ...UNCONFIGURED, GOOGLE_PLACES_API_KEY: undefined }, async () => {
+    stubTransport(() => null);
+    const originalAxiosGet = axios.get;
+    axios.get = async () => { throw new Error("Overpass mirrors unavailable"); };
+    const app = express();
+    app.use(safePlacesRouter);
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      const response = await fetch(`${base}/safe-places?lat=44.322&lng=-72.124`);
+      assert.equal(response.status, 502);
+      assert.deepEqual(await response.json(), { success: false, error: "Safe places lookup failed" });
+    } finally {
+      axios.get = originalAxiosGet;
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
 test("route: cache header, openNow param, and coordinate validation", async () => {
   await withEnv(CONFIGURED, async () => {
     stubTransport(() => null);
@@ -307,6 +414,7 @@ test("route: cache header, openNow param, and coordinate validation", async () =
       const first = await fetch(`${base}/safe-places?lat=28.8&lng=77.8`);
       assert.equal(first.status, 200);
       assert.equal(first.headers.get("x-safeplaces-cache"), "live");
+      assert.equal(first.headers.get("x-safeplaces-source"), "overpass");
       const body = await first.json();
       assert.equal(body.cached, false);
       assert.equal(body.elements.length, 3);
@@ -325,6 +433,12 @@ test("route: cache header, openNow param, and coordinate validation", async () =
       assert.ok(filteredBody.elements.every((el) => el.openNow !== false));
       const bad = await fetch(`${base}/safe-places?lat=999&lng=77.8`);
       assert.equal(bad.status, 400);
+      const trailingText = await fetch(`${base}/safe-places?lat=28.8oops&lng=77.8`);
+      assert.equal(trailingText.status, 400, "partial numeric strings are rejected");
+      const hexadecimal = await fetch(`${base}/safe-places?lat=0x1c&lng=77.8`);
+      assert.equal(hexadecimal.status, 400, "coordinates must use decimal notation");
+      const badPrediction = await fetch(`${base}/safe-places/predict?lat=28.8oops&lng=77.8`);
+      assert.equal(badPrediction.status, 400, "prediction validates full coordinate strings");
     } finally {
       restoreAxios();
       await new Promise((resolve) => server.close(resolve));
@@ -417,3 +531,4 @@ test("route (M4): tz param is accepted, an invalid tz is ignored, never a 400", 
     }
   });
 });
+
