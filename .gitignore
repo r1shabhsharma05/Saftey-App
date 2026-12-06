@@ -13,7 +13,7 @@
 *.p12
 *.pfx
 
-# Dependencies — historically tracked in this repo; keep new installs out.
+# Dependencies — install from committed lockfiles; never commit generated installs.
 node_modules/
 
 # Editor / OS noise
