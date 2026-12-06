@@ -473,8 +473,8 @@
         layers.push(new deck.ScatterplotLayer({
           id: 'user', data: [{ position: [userLng, userLat] }],
           getPosition: function (d) { return d.position; },
-          getRadius: 14, getFillColor: [34, 211, 238], getLineColor: [255, 255, 255],
-          lineWidthMinPixels: 2, radiusUnits: 'meters', pickable: false
+          getRadius: 10, getFillColor: [34, 211, 238], getLineColor: [255, 255, 255],
+          stroked: true, lineWidthMinPixels: 3, radiusUnits: 'pixels', pickable: false
         }));
       }
       // Safe places as 3D columns
@@ -533,8 +533,8 @@
       var layers = hasUserLocation ? [new deck.ScatterplotLayer({
         id: 'user-pulse', data: [{ position: [userLng, userLat] }],
         getPosition: function (d) { return d.position; },
-        getRadius: 30 + state.pulse * 55, getFillColor: [34, 211, 238, 60],
-        radiusUnits: 'meters', pickable: false
+        getRadius: 18 + state.pulse * 12, getFillColor: [34, 211, 238, 48],
+        radiusUnits: 'pixels', pickable: false
       })] : [];
       layers = layers.concat(staticLayers);
       overlay.setProps({ layers: layers });
