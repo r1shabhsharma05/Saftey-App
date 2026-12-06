@@ -25,7 +25,8 @@
   var VALID_CATEGORIES = {};
   Object.keys(CATEGORY_COLORS).forEach(function (c) { VALID_CATEGORIES[c] = true; });
   function validCoords(lat, lng) {
-    return isFinite(lat) && isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+    return typeof lat === 'number' && Number.isFinite(lat) && lat >= -90 && lat <= 90
+      && typeof lng === 'number' && Number.isFinite(lng) && lng >= -180 && lng <= 180;
   }
   function toCoordinate(value) {
     if (typeof value === 'number') return Number.isFinite(value) ? value : null;
