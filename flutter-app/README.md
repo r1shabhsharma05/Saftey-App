@@ -53,7 +53,7 @@ Flutter app (this repo)
 | `lib/utils/format.dart` | Pure geo math + formatting (haversine, decimation, durations) |
 | `lib/widgets/` | SOS dialog, journey card, Turnstile widget |
 | `test/` | Unit + widget tests (`flutter test`) |
-| `.github/workflows/flutter-build.yml` | CI: analyze → test → release APK → GitHub Release |
+| `../.github/workflows/flutter-build.yml` | CI: analyze → test → release APK → GitHub Release |
 
 ## Setup
 
@@ -91,7 +91,7 @@ flutter test           # 63 tests, no keys or network needed
 ### APK
 
 The APK comes from CI: push to `main` and
-`.github/workflows/flutter-build.yml` builds a release APK
+`.github/workflows/flutter-build.yml` (at the repo root) builds a release APK
 (split per ABI) and publishes it as GitHub Release `apk-1`
 (arm64 artifact kept 14 days).
 

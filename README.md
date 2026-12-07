@@ -77,7 +77,7 @@ variables live in the Vercel dashboard, not in this repo.
 ## Get the APK
 
 The APK comes from CI: push to `main` and
-`.github/workflows/flutter-build.yml` (inside `flutter-app/`) runs
+`.github/workflows/flutter-build.yml` (at the repo root) runs
 analyze → test → release APK (split per ABI) and publishes it as
 GitHub Release `apk-1`. Local `flutter build apk` is broken on the
 dev VM (Gradle daemon blocked by the sandbox) — use CI.
