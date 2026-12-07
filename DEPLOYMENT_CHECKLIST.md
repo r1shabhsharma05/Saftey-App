@@ -1,5 +1,11 @@
 # 🚀 SafeLife AI - Production Upgrade Complete!
 
+> **Note (Dec 2026):** the Expo app this checklist was written against has
+> been replaced by the Flutter app in `flutter-app/` (Expo code on the
+> `archive/expo-app` branch). The SOS behaviour still applies; code paths
+> now live in `flutter-app/lib/` and the backend URL is set with
+> `--dart-define=BACKEND_URL=…`.
+
 ## STATUS: ✅ READY FOR TESTING & DEPLOYMENT
 
 ### Summary of Changes
@@ -67,18 +73,9 @@ Your women safety app has been transformed from a UI demo into a **fully functio
 
 ## 🎯 NEXT STEPS - SETUP CHECKLIST
 
-### Step 1: Configure Backend IP
-**File**: `app/(tabs)/index.tsx` (Line 29)
-```typescript
-const API_BASE_URL = "http://192.168.0.108:5000";
-                    ↑ Change this to YOUR IP
-```
-
-**Find your IP**:
-```bash
-# Windows
-ipconfig
-
+### Step 1: Configure Backend URL
+The Flutter app talks to the live backend by default. For a local backend,
+pass `--dart-define=BACKEND_URL=http://<your-ip>:5000` to `flutter run`.
 # Mac/Linux  
 ifconfig
 ```
@@ -95,24 +92,23 @@ npm start
 📍 POST /alert - Receive safety alerts
 ```
 
-### Step 3: Start Mobile App
+### Step 3: Start the Flutter app
 ```bash
-cd "d:\SafeLife AI\mobile-app"
-npm start
+cd flutter-app
+flutter run --dart-define=SUPABASE_ANON_KEY=… --dart-define=TURNSTILE_SITE_KEY=…
 ```
 
 **Expected output**:
 ```
-Starting Metro Bundler...
-✓ Compiled successfully
-Expo waiting on exp://...
+Running Gradle task 'assembleDebug'...
+✓ Built build/app/outputs/flutter-apk/app-debug.apk
 ```
 
 ### Step 4: Test on Device
-1. Scan QR code with Expo Go
+1. Connect a phone (or start an emulator) — `flutter devices` lists targets
 2. Grant location permission
 3. Verify "LIVE" indicator appears
-4. Hold SOS button for 8 seconds
+4. Tap SOS (confirm in the dialog)
 5. Check backend terminal for alert log
 
 ---
@@ -154,7 +150,7 @@ Expo waiting on exp://...
 
 ## 📁 FILES MODIFIED
 
-### Main File
+### Main File (historical — Expo app, now `flutter-app/lib/screens/home_screen.dart`)
 - ✅ `app/(tabs)/index.tsx` - Complete production upgrade
 
 ### New Files  
@@ -220,9 +216,10 @@ Time: 2026-04-03T14:22:30.123Z
 
 ## 🚨 TROUBLESHOOTING
 
-### "Port 8081 already in use"
+### "App won't build / run"
 ```bash
-expo start --port 8083
+cd flutter-app
+flutter clean && flutter pub get && flutter run
 ```
 
 ### "Failed to send SOS alert"
@@ -247,8 +244,8 @@ expo start --port 8083
 
 Before considering this complete:
 
-- [ ] Backend IP configured in `index.tsx`
-- [ ] Backend server running on port 5000
+- [ ] Backend URL configured (`BACKEND_URL` dart-define, or live default)
+- [ ] Backend server running (live Vercel backend, or local on port 5000)
 - [ ] Mobile app starts without errors
 - [ ] Location permission granted
 - [ ] "LIVE" indicator shows
@@ -260,7 +257,7 @@ Before considering this complete:
 - [ ] Release before 100% cancels
 - [ ] No accidental double-triggers
 - [ ] Error messages clear and helpful
-- [ ] No console errors in Expo
+- [ ] No errors in `flutter analyze`
 - [ ] Smooth 60 FPS animations
 - [ ] All UI elements responsive
 
@@ -322,18 +319,15 @@ npm start
 
 ### Start App
 ```bash
-cd "d:\SafeLife AI\mobile-app"
-npm start
+cd flutter-app
+flutter run --dart-define=SUPABASE_ANON_KEY=… --dart-define=TURNSTILE_SITE_KEY=…
 ```
 
 ### View Backend Logs
 Check terminal where backend is running
 
 ### View App Logs
-Use Expo Go app's terminal or run:
-```bash
-npm start -- --clear
-```
+`flutter run` streams app logs to its own terminal.
 
 ### Test SOS Endpoint
 ```bash

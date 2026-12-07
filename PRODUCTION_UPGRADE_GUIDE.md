@@ -1,5 +1,12 @@
 # SafeLife AI - Production-Level Upgrade Guide
 
+> **Note (Dec 2026):** the Expo app this guide was written against has been
+> replaced by the Flutter app in `flutter-app/` (the Expo code lives on the
+> `archive/expo-app` branch). The SOS behaviour described here still applies;
+> code paths now live in `flutter-app/lib/` (`home_screen.dart`,
+> `services/sos_service.dart`, `services/location_service.dart`) and the
+> backend URL is set with `--dart-define=BACKEND_URL=…`, not in source.
+
 ## Overview
 Your SafeLife AI app has been upgraded from a UI demo to a **production-ready emergency safety system**. Here's what's been implemented:
 
@@ -128,13 +135,14 @@ app/(tabs)/index.tsx
 
 ---
 
-### 7. **Expo Router Compatibility** ✅
-- **No Navigation Conflicts**: Local Bottom Nav doesn't interfere with Expo Router tabs
-- **Tab Structure Maintained**: 
-  - `(tabs)/_layout.tsx` - Tab navigator
-  - `(tabs)/index.tsx` - Home screen (this file)
-  - `(tabs)/explore.tsx` - Map screen
-  - Profile screen
+### 7. **Navigation (Flutter)** ✅
+- **Bottom Nav**: `BottomNavigationBar` in `flutter-app/lib/main.dart`
+  (Home / Map / Guardians / Profile) — replaces the old Expo Router tabs
+- **Tab Structure Maintained**:
+  - `lib/screens/home_screen.dart` - Home screen
+  - `lib/screens/map_screen.dart` - Map screen
+  - `lib/screens/guardians_screen.dart` - Guardians screen
+  - `lib/screens/profile_screen.dart` - Profile screen
 - **Proper Cleanup**: All effects cleaned up on navigation
 
 ---
@@ -164,20 +172,10 @@ Shows ActivityIndicator while sending SOS:
 
 ## 🔧 Setup Instructions
 
-### 1. **Configure Backend IP** 
-Edit `app/(tabs)/index.tsx` line 29:
-```typescript
-const API_BASE_URL = "http://192.168.0.108:5000"; // Change this to your IP
-```
-
-Get your IP:
-```bash
-# Windows
-ipconfig
-
-# Mac/Linux
-ifconfig
-```
+### 1. **Configure Backend URL**
+The Flutter app talks to the live backend by default. To point at a local
+backend, pass `--dart-define=BACKEND_URL=http://<your-ip>:5000` to
+`flutter run` (see `flutter-app/README.md`).
 
 ### 2. **Ensure Backend is Running** ✅
 ```bash
@@ -186,17 +184,15 @@ npm start
 # Should show: ✅ Server running on port 5000
 ```
 
-### 3. **Start Mobile App** 
+### 3. **Start the Flutter app**
 ```bash
-cd "d:\SafeLife AI\mobile-app"
-npm start
-# App loads on http://localhost:8083
+cd flutter-app
+flutter run --dart-define=SUPABASE_ANON_KEY=… --dart-define=TURNSTILE_SITE_KEY=…
 ```
 
 ### 4. **Test on Device**
-- Scan QR code with Expo Go app
-- Grant location permission when prompted
-- Hold SOS button to test alert
+- Connect a phone (or start an emulator); grant location permission when prompted
+- Tap SOS to test alert
 - Check backend terminal for incoming alerts
 
 ---
@@ -255,13 +251,9 @@ Time: 2026-04-03T14:22:30.123Z
 ### Before Launch:
 1. **Update Backend URL** with production server IP/domain
 2. **Enable Background Location** (optional):
-   ```typescript
-   // Add to app.json
-   "plugins": [
-     ["expo-location", {
-       "locationAlwaysAndWhenInUsePermissions": "true"
-     }]
-   ]
+   ```dart
+   // geolocator + permission_handler in flutter-app/pubspec.yaml;
+   // request `Permission.locationAlways` before starting a journey
    ```
 
 3. **Add Trusted Contact List** to backend
@@ -295,7 +287,8 @@ Time: 2026-04-03T14:22:30.123Z
 
 ### App won't start
 ```bash
-npm start -- --reset-cache
+cd flutter-app
+flutter clean && flutter pub get && flutter run
 ```
 
 ### Location permission issues
@@ -309,10 +302,9 @@ npm start -- --reset-cache
 - Check device internet connection
 - Look at backend terminal for errors
 
-### Port 8081 already in use
+### Flutter run fails to find a device
 ```bash
-# Use different port
-expo start --port 8083
+flutter devices   # lists connected phones / emulators
 ```
 
 ### Location shows "Fetching..."
@@ -327,11 +319,11 @@ expo start --port 8083
 ```
 ┌─────────────────────────────────────────┐
 │   SafeLife Home Screen                  │
-│   (app/(tabs)/index.tsx)                │
+│   (flutter-app/lib/screens/home_screen.dart) │
 └─────────────────────────────────────────┘
          │
          ├─→ Location Service
-         │   └─→ expo-location
+         │   └─→ geolocator
          │       └─→ Permission Check
          │       └─→ Fetch GPS
          │
@@ -394,8 +386,8 @@ useEffect(() => {
 For issues or questions:
 1. Check terminal error logs
 2. Review this guide's troubleshooting section
-3. Check `console.log` outputs in Expo Go
-4. Verify API_BASE_URL and backend connectivity
+3. Check `debugPrint` outputs in the `flutter run` terminal
+4. Verify BACKEND_URL and backend connectivity
 
 ---
 

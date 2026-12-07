@@ -16,12 +16,6 @@ updates:
       day: "monday"
     open-pull-requests-limit: 5
   - package-ecosystem: "npm"
-    directory: "/mobile-app"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-  - package-ecosystem: "npm"
     directory: "/landing"
     schedule:
       interval: "weekly"

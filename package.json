@@ -7,18 +7,13 @@
     "start": "concurrently \"npm run backend\" \"npm run frontend\"",
     "dev": "concurrently --names \"Backend,Frontend\" --prefix \"[{name}]\" --prefix-colors blue.bold,cyan.bold \"npm run backend\" \"npm run frontend\"",
     "backend": "cd Backend && npm start",
-    "frontend": "cd mobile-app && npx expo start --clear",
+    "frontend": "cd flutter-app && flutter run",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
-  "dependencies": {
-    "body-parser": "^2.2.2",
-    "cors": "^2.8.6",
-    "express": "^5.2.1"
-  },
   "devDependencies": {
     "concurrently": "^9.2.1"
   },
