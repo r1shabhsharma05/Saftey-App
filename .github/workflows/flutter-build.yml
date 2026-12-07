@@ -29,7 +29,7 @@ jobs:
         run: flutter test
       - name: Build release APK (split per ABI)
         working-directory: flutter-app
-        run: flutter build apk --release --split-per-abi
+        run: flutter build apk --release --split-per-abi --dart-define=SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }} --dart-define=TURNSTILE_SITE_KEY=${{ secrets.TURNSTILE_SITE_KEY }}
       - name: Upload release APK (arm64)
         uses: actions/upload-artifact@v4
         with:
