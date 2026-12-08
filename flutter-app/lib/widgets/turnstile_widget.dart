@@ -12,7 +12,10 @@
 // to ship). With no site key the widget renders a quiet notice and
 // reports no token; the calls proceed token-less and the server
 // decides (fail-open while TURNSTILE_SECRET_KEY is unset, hard 400
-// once it is set). The widget alone enforces nothing.
+// once it is set). The widget alone enforces nothing. The WebView
+// also needs the release APK to hold the INTERNET permission
+// (android/app/src/main/AndroidManifest.xml) — without it the
+// challenge script never loads and the widget errors after ~5 s.
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -20,6 +23,15 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 /// Site key, injected at build time. Empty default = unconfigured.
 const String turnstileSiteKey = String.fromEnvironment('TURNSTILE_SITE_KEY');
+
+/// Origin the widget page loads under. Turnstile site keys are
+/// domain-scoped: the widget must render on a domain in the key's
+/// allowlist, or render() fires the error callback. Inline HTML
+/// has no origin of its own (about:blank), so load it under the
+/// app's web domain — the login captcha was verified live there,
+/// so this domain is allowlisted for this key. If the dashboard
+/// allowlist ever changes, update this URL to match it.
+const String _turnstileBaseUrl = 'https://safelife-ai.vercel.app/';
 
 /// Handle the parent holds so it can reset the challenge after a
 /// verified use — Turnstile tokens are single-use, so a spent token
@@ -110,7 +122,10 @@ class _TurnstileWidgetState extends State<TurnstileWidget> {
                   : NavigationDecision.prevent,
         ),
       )
-      ..loadHtmlString(_buildHtml(turnstileSiteKey));
+      ..loadHtmlString(
+        _buildHtml(turnstileSiteKey),
+        baseUrl: _turnstileBaseUrl,
+      );
   }
 
   void _reset() {

@@ -1,4 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- INTERNET: the Flutter template declares this only in the
+         debug/profile manifests, NOT in the release manifest — so
+         the release APK ships without it and the OS blocks ALL
+         network access (Supabase, backend, and the Turnstile
+         challenge script). The widget then exhausts its ~5 s retry
+         and reports "Human verification failed to load". -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <application
         android:label="safelife"
         android:name="${applicationName}"
