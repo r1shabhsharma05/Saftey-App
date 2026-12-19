@@ -1,19 +1,50 @@
 # SafeLife — personal safety, one tap away
 
-SafeLife is a personal-safety app. One tap on SOS sends the user's live
-location to their guardians by Telegram + SMS, and the app immediately
-shows the nearest safe place to run to — with a road route to get there.
-Guardians can also watch a journey live and get alerted if the traveller
-goes overdue, deviates, or stops.
+Built by Rishabh Sharma. One tap on SOS sends the user's live location
+to their guardians on Telegram, and the app immediately shows the
+nearest safe place to run to, with a road route to get there.
+Guardians can also watch a journey live and get alerted if the
+traveller goes overdue, deviates, or stops.
 
-**Live:** app at <https://safelife-ai.vercel.app>, backend at
-<https://safelife-backend-rish0000-dots-projects.vercel.app>
+**What works now**
 
-> **Dec 2026 — Expo → Flutter.** The app was rebuilt in Flutter
-> (`flutter-app/`), replacing the Expo / React Native app. The old code
-> is preserved on branch `archive/expo-app`. The backend, database, and
-> landing site are unchanged — the Flutter app talks to the same live
-> backend and Supabase project.
+- Backend live: <https://safelife-backend-rish0000-dots-projects.vercel.app>
+  (Node.js + Express on Vercel — auth, SOS alerts, safe places, routes,
+  journeys, guardians).
+- Telegram SOS alerts are live.
+- Flutter app (`flutter-app/`, rebuilt Dec 2026 replacing the Expo /
+  React Native app, preserved on branch `archive/expo-app`), shipped
+  as CI-built GitHub Release
+  [`apk-1`](https://github.com/r1shabhsharma05/Saftey-App/releases/tag/apk-1)
+  (19.2 MB). <https://safelife-ai.vercel.app> is the last Expo web build,
+  not the Flutter app.
+
+**Try it**
+
+1. Download `apk-1` from the release above and install it on Android, or
+2. Run from source: `cd flutter-app && flutter pub get && flutter run`
+   with keys passed via `--dart-define` (see "Run the app" below —
+   keys are never committed).
+
+**Not proven yet — honest status**
+
+- Phone install + Create Account captcha test are still pending
+  (owner's step): the APK is CI-built, not yet verified on a real device.
+- SMS is blocked: no SMS gateway phone is linked, so SMS delivery does
+  not work yet. Telegram is the live alert path.
+- SOS end-to-end from the Flutter build, GPS/permissions on a phone,
+  recording, and one live forgot-password round-trip are unverified
+  (detail under "What is verified vs not verified" below).
+
+**What Rishabh built, and the evidence**
+
+The Flutter rebuild, the Express backend, phone + password auth mapped
+to a synthetic Supabase identity with a server-side sign-up hook, the
+SOS → Telegram flow, nearest-safe-place + OSRM routing on free
+CARTO/OSM map tiles (no paid Google Maps API), and journey/guardian
+alerts. Evidence in this repo: `flutter analyze` 0 errors / 0 warnings,
+`flutter test` 63/63, backend `npm test` 593/593 — commands and dates
+under "What is verified vs not verified" below.
 
 ## How it works
 
