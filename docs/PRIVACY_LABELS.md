@@ -22,11 +22,12 @@ answers must always match this inventory.
 | Address | Not collected — nothing writes it; display removed; column dropped by migration `20261116020000_drop_profiles_address.sql` | — (column no longer exists) | **H6 CLOSED:** no address is collected |
 | Profile photo | Not collected in the Flutter build — no photo picker; the `avatars` bucket exists server-side but the app never uploads to it | — | If a picker is added later, this row + the privacy page + the store forms must be updated first (§6) |
 | Public user ID (`unique_id`, `SL-XXXXXXXX`) | Generated at profile creation | Supabase `profiles` | Display ID only; random since run-2 4.2 (CSPRNG, not `Math.random`) |
-| Precise location | SOS alert + started journeys, incl. journey trail | Supabase `sos_alerts` / `journeys`; Telegram + SMS to chosen contacts; Mapbox / Overpass / OSRM to fetch map data | Only during SOS or a journey the user starts. No background tracking. Precise coords ARE stored while live — the ~1.1 km cell applies only to the anonymised `feature_events` log, not to alerts/journeys. Retention: closed/failed alerts are rounded to the ~1.1 km cell after 90 days, finished journeys deleted after 30 days (`Backend/services/retention.js`; scheduled purge wiring pending — until it is wired, rows persist). Live alerts/journeys are never rounded or deleted |
+| Precise location | SOS alert + started journeys, incl. journey trail | Supabase `sos_alerts` / `journeys`; Telegram to chosen contacts (SMS is blocked — no gateway phone is linked, so no SMS is sent today); Google Places / Overpass / OSRM / CARTO to fetch place, route, and map data | Only during SOS or a journey the user starts. No background tracking. Precise coords ARE stored while live — the ~1.1 km cell applies only to the anonymised `feature_events` log (which has no owner column), not to alerts/journeys. Retention: closed/failed alerts are rounded to the ~1.1 km cell after 90 days, finished journeys deleted after 30 days (`Backend/services/retention.js`, run daily by the QStash schedule `0 3 * * *` → `POST /callbacks/purge-retention`, signature-verified, live since 30 Nov 2026). Live alerts/journeys are never rounded or deleted. Telegram messages already sent cannot be recalled |
 | Emergency contacts (names + phones) | User types name + phone by hand, `emergency_contacts` | Supabase `emergency_contacts` | Only the contacts the user enters are saved. No address-book picker in this build (no contacts plugin) — the app never reads the device address book |
-| Guardians (names + phones) | User adds, `guardians` | Supabase `guardians` | Verified by 6-digit SMS code before they receive alerts |
-| SOS alert details + status + battery level | SOS / battery-alert calls | Supabase `sos_alerts`; Telegram + SMS to chosen contacts | Battery level at alert time only |
+| Guardians (names + phones) | User adds, `guardians` | Supabase `guardians` | 6-digit SMS-code verification exists in code but cannot complete today: SMS is blocked (no gateway phone linked), so no code is sent |
+| SOS alert details + status + battery level | SOS / battery-alert calls | Supabase `sos_alerts`; Telegram to chosen contacts (SMS blocked, not sent) | Battery level at alert time only |
 | Voice audio (≤ 30 s per clip, ≤ 2 MB) + transcripts | Not collected in the Flutter build — recording is a stub that records nothing, and there is no voice-transcribe/synthesize screen | — | The backend `/voice/*` routes still exist, but the app never calls them. If voice features are built, this row + the privacy page + the store forms must be updated first (§6) |
+| Evidence chunks (alert media registry) | Not collected in the Flutter build — recording is a stub, so the app registers no chunks | Backend evidence registry + storage exist (`Backend/routes/evidence.js`) but receive nothing from the current app | Known gap: account deletion does not yet wipe the evidence-chunk registry/objects. Harmless while the app sends none; must be closed before any recording feature ships (§6) |
 | Turnstile token | Sign-up / login code requests | Cloudflare Turnstile verification (`challenges.cloudflare.com`) | Bot check only; the secret key is server-side |
 | Gnani usage counters (caller key `user:<id>` or `ip:<ip>`, day, count) | Server-side, per voice call | Supabase `gnani_daily_usage` | Cost guard (50/day). Caller key only — no audio, no transcript stored here |
 | Auth session | Supabase Auth (JWT in `flutter_secure_storage`) | Device secure storage + Supabase Auth | No cookies, no server session store |
@@ -105,7 +106,7 @@ Play Console (they are his submission, not Muse's).
 | Does the app collect or share user data? | Yes — collects (below); shares with the service providers in §5 only |
 | Personal info — Name | Collected (account), not shared except with SOS recipients the user chose |
 | Personal info — Email | Collected (account), not shared |
-| Personal info — Phone number | Collected (account + login), shared with chosen SOS recipients via SMS/Telegram only |
+| Personal info — Phone number | Collected (account + login), shared with chosen SOS recipients via Telegram only (SMS is blocked and not sent today) |
 | Personal info — Date of birth | Collected (account, age gate), not shared — stored in Supabase `profiles.date_of_birth` (server-owned), mirrored in Auth `user_metadata` |
 | Personal info — Address | Not collected (column dropped by migration `20261116020000_drop_profiles_address.sql`; nothing ever wrote it) |
 | Personal info — User IDs | Collected (Supabase user id + `SL-` display id), not shared |
@@ -118,8 +119,8 @@ Play Console (they are his submission, not Muse's).
 | Health / fitness | Not collected |
 | Messages | Not collected (SOS alerts are the user's own emergency messages to chosen contacts — declare as such if the form asks) |
 | Device / other IDs | Not collected for advertising; no advertising ID |
-| Data encrypted in transit? | Yes — HTTPS everywhere; Supabase, Gnani, Telegram, httpSMS all over TLS |
-| Data deletable? | Yes — in-app **Profile → Delete account** wipes profile, contacts, guardians, journeys, SOS alerts. Copies already sent (SMS/Telegram) cannot be recalled — stated in the privacy policy |
+| Data encrypted in transit? | Yes — HTTPS everywhere; Supabase, Telegram, Google Places, Overpass, OSRM all over TLS (httpSMS/Gnani are not called by the current app) |
+| Data deletable? | Yes — in-app **Profile → Delete account** (fresh-session re-auth required) wipes profile, emergency contacts, guardians, journeys, SOS alerts, phone code rows, usage counters, and the avatar object, then deletes the auth user; a partial wipe reports the failed tables and leaves the account retryable. Copies already sent (Telegram) cannot be recalled — stated in the privacy policy. Known gap: the backend evidence-chunk registry is not wiped yet (§1) |
 | Data collected for advertising / tracking? | No — no ads, no analytics, no tracking SDKs (§2) |
 | Children | 13 and over only — the age gate is enforced at sign-up and sign-in; under-13 accounts cannot be created or used. There is no parental-consent flow, because under-13s are not admitted at all — stated in the privacy policy |
 
@@ -147,10 +148,15 @@ data types:
 | Sensitive Info | No (voiceprints are not enrolled; no voice features in the app) | — | No |
 
 Third-party sharing to declare: Supabase (hosting/auth/DB),
-Telegram (SOS delivery), httpSMS (SMS),
-Mapbox / Overpass / OSRM (maps), Google Maps (SOS link),
+Telegram (SOS delivery), Google Places (safe-place prediction —
+receives the query coordinates), Overpass / OSRM / CARTO
+(fallback places, routes, map tiles), Google Maps (SOS link),
 Cloudflare Turnstile (bot check), Firebase Cloud Messaging
 (push — server-side only, no tokens collected yet).
+httpSMS is NOT declared as active sharing: SMS is blocked (no
+gateway phone linked) and it receives nothing today; declare it
+only when SMS actually sends. Mapbox is not used by the current
+app or backend and is not declared.
 Gnani Vachana is NOT declared: the app sends it no audio today
 (§3 — backend-only until a voice feature is built).
 

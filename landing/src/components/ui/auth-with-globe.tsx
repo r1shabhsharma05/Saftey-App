@@ -50,7 +50,7 @@ function GoogleIcon({ className }: { className?: string }) {
 const AUTH_LINKS = [
   {
     icon: Globe,
-    label: "Open the SafeLife web app",
+    label: "Legacy Expo web app (old build)",
     href: WEB_APP_URL,
   },
   {
@@ -361,9 +361,10 @@ export default function AuthWithGlobe({
                   </p>
                 </div>
                 <p className="text-sm leading-relaxed text-zinc-500 dark:text-zinc-400">
-                  This is the same account the SafeLife app uses. Open the
-                  web app or download the APK — sign in there with this email
-                  to pick up your guardians and alerts.
+                  This is the same account the SafeLife app uses. Download
+                  the Android APK (the current app) and sign in there with
+                  this email to pick up your guardians and alerts. The web
+                  app is the legacy Expo build.
                 </p>
                 <a
                   href={WEB_APP_URL}
@@ -371,7 +372,7 @@ export default function AuthWithGlobe({
                   rel="noreferrer"
                   className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-white text-sm font-semibold text-black transition-opacity hover:opacity-90"
                 >
-                  Open web app
+                  Legacy web app (Expo)
                   <ArrowRight className="h-4 w-4" />
                 </a>
                 <a

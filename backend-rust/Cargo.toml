@@ -1,0 +1,23 @@
+[package]
+name = "safelife-backend-rust"
+version = "0.1.0"
+edition = "2021"
+
+# Rust rewrite of Backend/ (Express). API parity is the contract: same
+# paths, methods, JSON shapes, status codes, client-visible messages.
+# Supabase is REST-only (PostgREST + Auth API) — no ORM, mirroring Node.
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] } # Node key order in JSON bodies
+
+scrypt = "0.11"
+sha2 = "0.11.3"
+hmac = "0.13.0"
+rand = "0.8"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -36,21 +36,21 @@ function GithubIcon({ className }: { className?: string }) {
 }
 
 const MARQUEE = [
-  "React Native",
-  "Expo",
+  "Flutter",
+  "Dart",
   "Node.js",
-  "TypeScript",
   "Supabase",
   "Vercel",
-  "Render",
   "Telegram",
+  "Google Places",
+  "OpenStreetMap",
 ];
 
 const FEATURES = [
   {
     icon: Siren,
     title: "One-tap SOS",
-    body: "A single tap sends an emergency alert with live GPS — never blocked waiting for a perfect fix. Confirmed working.",
+    body: "A single tap sends an emergency alert with live GPS to your guardians on Telegram — never blocked waiting for a perfect fix. SMS is not available yet.",
   },
   {
     icon: WifiOff,
@@ -65,12 +65,12 @@ const FEATURES = [
   {
     icon: Shield,
     title: "Safe Hub",
-    body: "Nearby police stations and safe places from real OpenStreetMap data — police within 20 km, everything else within 10 km.",
+    body: "Nearby police stations, hospitals, and crowded hubs from Google Places + OpenStreetMap data — police within 20 km, everything else within 10 km. Map data can be stale; you choose where to go.",
   },
   {
     icon: Route,
     title: "SafeRoute",
-    body: "In-app walking route to the nearest-best safe place with distance + ETA. Live-probed: 1,629 m / 1,303 s / 69 polyline points.",
+    body: "In-app walking route to the nearest suggested place with distance + ETA. Live-probed: 1,629 m / 1,303 s / 69 polyline points. A route is guidance, not a safety guarantee.",
   },
   {
     icon: BatteryLow,
@@ -103,7 +103,7 @@ const STEPS = [
 ];
 
 const KPIS = [
-  { value: "162/162", label: "backend tests passing" },
+  { value: "593/593", label: "backend tests passing" },
   { value: "30/15 min", label: "SOS rate limit per IP" },
   { value: "20 km", label: "police-station search radius" },
   { value: "0", label: "mock data anywhere" },
@@ -111,12 +111,13 @@ const KPIS = [
 
 // Real, current system status — no invented numbers.
 const STATUS = [
-  { name: "SOS flow", state: "Working", ok: true, note: "confirmed by the user, 23 Oct" },
-  { name: "Backend API", state: "Live", ok: true, note: "Vercel, 162/162 tests" },
-  { name: "Web app", state: "Live", ok: true, note: "safelife-ai.vercel.app" },
+  { name: "Android app (Flutter)", state: "APK released", ok: true, note: "apk-1 on GitHub Releases; real-phone SOS test pending" },
+  { name: "Backend API", state: "Live", ok: true, note: "Vercel, 593/593 tests" },
+  { name: "Legacy web app (Expo)", state: "Live", ok: true, note: "safelife-ai.vercel.app — old build, not the Flutter app" },
   { name: "Telegram alerts", state: "Live", ok: true, note: "@safe_alret_bot" },
-  { name: "SMS alerts", state: "Blocked", ok: false, note: "httpSMS key returned 401 — needs re-check" },
-  { name: "Safe places", state: "Degraded", ok: false, note: "live endpoint 502, mobile fallback covers" },
+  { name: "SMS alerts", state: "Blocked", ok: false, note: "no SMS gateway phone linked — Telegram only" },
+  { name: "Safe places", state: "Live", ok: true, note: "Google Places prediction + OpenStreetMap fallback" },
+  { name: "SOS recording", state: "Not built", ok: false, note: "stub in the Flutter app — no audio is recorded" },
 ];
 
 function SosButton() {
@@ -269,7 +270,7 @@ export default function App() {
               href={RELEASES_URL}
               target="_blank"
               rel="noreferrer"
-              className="group inline-flex h-13 items-center gap-2 rounded-full border border-white/30 bg-transparent px-8 py-3.5 text-sm font-bold tracking-wide text-white transition-colors hover:border-white hover:bg-white hover:text-black"
+              className="group inline-flex h-13 items-center gap-2 rounded-full bg-white px-8 py-3.5 text-sm font-bold tracking-wide text-black transition-opacity hover:opacity-90"
             >
               DOWNLOAD APK
               <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
@@ -278,9 +279,9 @@ export default function App() {
               href={WEB_APP_URL}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex h-13 items-center gap-2 rounded-full bg-white px-8 py-3.5 text-sm font-bold tracking-wide text-black transition-opacity hover:opacity-90"
+              className="inline-flex h-13 items-center gap-2 rounded-full border border-white/30 bg-transparent px-8 py-3.5 text-sm font-bold tracking-wide text-white transition-colors hover:border-white hover:bg-white hover:text-black"
             >
-              OPEN WEB APP
+              LEGACY WEB APP (EXPO)
             </a>
           </motion.div>
 
@@ -560,7 +561,7 @@ export default function App() {
               "Offline queue + SafeRoute",
               "Safe Hub (police, hospitals)",
               "Low-battery alerts",
-              "Android · iOS · Web",
+              "Android APK (Flutter)",
             ].map((t) => (
               <li key={t} className="flex items-center gap-2.5">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
@@ -578,7 +579,7 @@ export default function App() {
             DOWNLOAD APK
           </a>
           <p className="mt-3 text-xs text-zinc-500">
-            Release APK ships 22 Nov 2026 — the button opens the releases page.
+            Flutter APK (apk-1) is on GitHub Releases — the button opens the releases page. Real-phone SOS test still pending.
           </p>
         </div>
       </section>
@@ -607,7 +608,7 @@ export default function App() {
           </div>
           <div className="flex items-center gap-6 text-sm text-zinc-400">
             <a href={WEB_APP_URL} target="_blank" rel="noreferrer" className="hover:text-white">
-              Web app
+              Legacy web app (Expo)
             </a>
             <a href={REPO_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 hover:text-white">
               <GithubIcon className="h-4 w-4" />
@@ -624,7 +625,7 @@ export default function App() {
             </a>
           </div>
           <p className="text-xs text-zinc-600">
-            Built by Rishabh Sharma · SafeLife 2.0 — Day 30 release 22 Nov 2026
+            Built by Rishabh Sharma · Flutter rebuild, apk-1 Dec 2026
           </p>
         </div>
       </footer>

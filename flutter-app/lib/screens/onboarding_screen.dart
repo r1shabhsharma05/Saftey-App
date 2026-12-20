@@ -49,7 +49,7 @@ const _slides = [
     line1: 'Safe places',
     accent: 'Near You',
     line2: '',
-    meta: 'Police, hospitals, crowded hubs\n+ a walking route to the nearest',
+    meta: 'Police, hospitals, crowded hubs from map data\nYou choose where to go — we show the route',
     avatars: false,
   ),
 ];

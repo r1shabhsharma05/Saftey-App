@@ -55,6 +55,7 @@ class _MapScreenState extends State<MapScreen> {
 
   List<SafePlace> _places = [];
   String _placesSource = '';
+  bool _placesCached = false;
   String? _placesError;
   int _placesGen = 0;
 
@@ -175,6 +176,7 @@ class _MapScreenState extends State<MapScreen> {
       setState(() {
         _places = result.places;
         _placesSource = result.source;
+        _placesCached = result.cached;
         _placesError = null;
       });
     } catch (_) {
@@ -463,6 +465,7 @@ class _MapScreenState extends State<MapScreen> {
                   _nearestPlace == null ? null : _distanceKm(_nearestPlace!),
               count: _places.length,
               source: _placesSource,
+              cached: _placesCached,
             ),
           ),
           Positioned(
@@ -607,6 +610,7 @@ class _HudBar extends StatelessWidget {
   final double? nearestKm;
   final int count;
   final String source;
+  final bool cached;
 
   const _HudBar({
     required this.error,
@@ -614,6 +618,7 @@ class _HudBar extends StatelessWidget {
     required this.nearestKm,
     required this.count,
     required this.source,
+    required this.cached,
   });
 
   static const _hudText = TextStyle(
@@ -667,7 +672,7 @@ class _HudBar extends StatelessWidget {
           if (nearest != null) ...[
             const SizedBox(width: 8),
             Text(
-              '$count NEARBY · ${source == 'google-places' ? 'GOOGLE PLACES' : 'OSM'}',
+              '$count NEARBY · ${source == 'google-places' ? 'GOOGLE PLACES' : 'OSM'}${cached ? ' · CACHED' : ''}',
               style: _hudText.copyWith(color: AppTheme.textSecondary),
             ),
           ],
@@ -821,6 +826,22 @@ class _PlaceCard extends StatelessWidget {
               '${formatDistanceKm(distanceKm)} away  ·  '
               '~${formatDuration(walkMinutes * 60)} walk',
               style: const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
+            ),
+            if (place.openNow != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                place.openNow! ? 'Listed open now' : 'Listed closed now',
+                style: TextStyle(
+                  color: place.openNow! ? AppTheme.primary : Colors.amber,
+                  fontSize: 13,
+                ),
+              ),
+            ],
+            const SizedBox(height: 4),
+            const Text(
+              'From map data — it may be closed or changed. '
+              'You choose where to go; no place is guaranteed safe.',
+              style: TextStyle(color: AppTheme.textSecondary, fontSize: 12),
             ),
             if (route != null) ...[
               const SizedBox(height: 4),

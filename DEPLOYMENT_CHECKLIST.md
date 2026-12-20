@@ -1,15 +1,22 @@
-# 🚀 SafeLife AI - Production Upgrade Complete!
+# SafeLife — Deployment Checklist (HISTORICAL, April 2026)
 
-> **Note (Dec 2026):** the Expo app this checklist was written against has
-> been replaced by the Flutter app in `flutter-app/` (Expo code on the
-> `archive/expo-app` branch). The SOS behaviour still applies; code paths
-> now live in `flutter-app/lib/` and the backend URL is set with
-> `--dart-define=BACKEND_URL=…`.
+> **⚠️ Historical document — superseded, do not deploy from this.**
+> Written 3 April 2026 for the Expo hackathon build. The Expo app was
+> replaced by the Flutter app in `flutter-app/` in Dec 2026 (Expo code
+> on branch `archive/expo-app`); `safelife-ai.vercel.app` serves that
+> legacy Expo web build, and the current try-it artifact is the
+> CI-built GitHub Release `apk-1`. The "production ready" verdicts
+> below were April hackathon claims and are **not** current status:
+> as of 20 Dec 2026 the Flutter APK has not passed a real-phone
+> install + SOS test, SMS delivery is blocked (Telegram only), and
+> SOS recording is a stub. Current truth lives in `README.md`
+> ("What works now" / "Not proven yet") and `flutter-app/README.md`.
+> Kept only as project history.
 
-## STATUS: ✅ READY FOR TESTING & DEPLOYMENT
+## STATUS (April 2026, historical): ✅ READY FOR TESTING & DEPLOYMENT
 
 ### Summary of Changes
-Your women safety app has been transformed from a UI demo into a **fully functional production-level emergency system**.
+Your women safety app has been transformed from a UI demo into a **fully functional production-level emergency system**. *(April 2026 claim — see the banner at the top for current status.)*
 
 ---
 
@@ -278,7 +285,7 @@ Component Status:
 ├─ Haptics .............................. ✅ CONFIGURED
 └─ Documentation ........................ ✅ COMPLETE
 
-Overall: 🚀 PRODUCTION READY
+Overall: 🚀 PRODUCTION READY *(April 2026 verdict — superseded; see banner)*
 ```
 
 ---
@@ -338,10 +345,10 @@ curl -X POST http://192.168.0.108:5000/alert \
 
 ---
 
-## 🎉 YOU'RE DONE!
+## 🎉 YOU'RE DONE! *(April 2026 — historical)*
 
 Your SafeLife AI app is now:
-✅ Production-ready
+✅ Production-ready *(April claim — not current status, see banner)*
 ✅ Fully functional
 ✅ Error-handled
 ✅ Performance-optimized

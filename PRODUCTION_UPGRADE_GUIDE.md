@@ -1,14 +1,19 @@
-# SafeLife AI - Production-Level Upgrade Guide
+# SafeLife — Production Upgrade Guide (HISTORICAL, April 2026)
 
-> **Note (Dec 2026):** the Expo app this guide was written against has been
-> replaced by the Flutter app in `flutter-app/` (the Expo code lives on the
-> `archive/expo-app` branch). The SOS behaviour described here still applies;
-> code paths now live in `flutter-app/lib/` (`home_screen.dart`,
-> `services/sos_service.dart`, `services/location_service.dart`) and the
-> backend URL is set with `--dart-define=BACKEND_URL=…`, not in source.
+> **⚠️ Historical document — superseded.** Written 3 April 2026 for
+> the Expo hackathon build. The Expo app was replaced by the Flutter
+> app in `flutter-app/` in Dec 2026 (Expo code on branch
+> `archive/expo-app`); `safelife-ai.vercel.app` is that legacy Expo
+> web build, and the current try-it artifact is the CI-built GitHub
+> Release `apk-1`. The "production-ready emergency safety system"
+> claims below are April 2026 hackathon claims, **not** current
+> status: as of 20 Dec 2026 the Flutter APK has not passed a
+> real-phone install + SOS test, SMS delivery is blocked (Telegram
+> only), and SOS recording is a stub. Current truth lives in
+> `README.md` and `flutter-app/README.md`. Kept only as history.
 
 ## Overview
-Your SafeLife AI app has been upgraded from a UI demo to a **production-ready emergency safety system**. Here's what's been implemented:
+Your SafeLife AI app has been upgraded from a UI demo to a **production-ready emergency safety system**. *(April 2026 claim — see the banner at the top for current status.)* Here's what's been implemented:
 
 ---
 
@@ -399,7 +404,7 @@ Your app now has:
 ✅ Professional error handling
 ✅ Optimized performance
 ✅ Clean, maintainable code
-✅ Production-ready architecture
+✅ Production-ready architecture *(April 2026 claim — superseded, see banner)*
 ✅ Haptic & visual feedback
 ✅ Ready for hackathon/demo!
 

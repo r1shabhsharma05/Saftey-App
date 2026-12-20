@@ -25,13 +25,15 @@ was not copied.
 - **Hero** — white particle vortex canvas (`src/components/VortexCanvas.tsx`,
   funnel + ripple disc, `requestAnimationFrame`, reduced-motion safe) behind a
   huge centred headline "The personal safety system for every emergency",
-  two pill CTAs (**DOWNLOAD APK** + **OPEN WEB APP**), pulsing SOS button,
-  and a scrolling stack marquee (React Native, Expo, Node.js, Supabase…).
+  two pill CTAs (**DOWNLOAD APK** primary + **LEGACY WEB APP (EXPO)**
+  secondary — `safelife-ai.vercel.app` is the old Expo build, not the
+  Flutter app), pulsing SOS button, and a scrolling stack marquee
+  (Flutter, Dart, Node.js, Supabase…).
 - **Product preview** — "SafeLife Command" dashboard mock: alert status, live
   location, escalation ladder, alert timeline, Safe Hub.
-- **Insights** — KPI cards (162/162 tests, 30/15 min, 20 km, 0 mock) + a live
-  system-status list (real states, including the blocked SMS + degraded
-  safe-places — nothing dressed up).
+- **Insights** — KPI cards (593/593 tests, 30/15 min, 20 km, 0 mock) + a live
+  system-status list (real states, including blocked SMS, the recording
+  stub, and the pending real-phone SOS test — nothing dressed up).
 - **Features** — One-tap SOS, Offline queue, Live tracking, Safe Hub, SafeRoute,
   Low-battery alerts.
 - **How it works** — 4-step SOS flow.

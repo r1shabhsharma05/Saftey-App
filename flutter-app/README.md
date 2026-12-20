@@ -13,7 +13,8 @@ from this repo except the APK built by CI (see below).
 
 Someone in trouble should not have to type, search, or navigate
 menus. SafeLife reduces "I need help" to a single SOS press:
-guardians get the location by Telegram + SMS, and the app
+guardians get the location by Telegram (SMS is blocked — no
+gateway phone is linked, so no SMS is sent), and the app
 immediately shows the nearest police station, hospital, or crowded
 safe place — and how to walk there. Guardians can also watch a
 journey live and get an alert if the traveller goes overdue,
@@ -27,8 +28,9 @@ Flutter app (this repo)
   │   Supabase Auth identity; sign-up completes via the backend
   │   POST /auth/signup/complete (direct signUp is rejected by a
   │   server-side pre-user-creation hook)
-  ├─ SOS: POST /sos → Telegram + SMS to guardians, with location
-  │   + a recording; then the map opens on the nearest safe place
+  ├─ SOS: POST /alert → Telegram to guardians, with location
+  │   (SMS blocked, recording is a stub — no audio); then the map
+  │   opens on the nearest safe place
   ├─ Map: flutter_map + free CARTO Dark Matter raster tiles
   │   (OSIRIS HUD look, OSM fallback) — no paid Google Maps JS
   │   API. Safe places from GET /safe-places (Overpass) and
@@ -48,7 +50,7 @@ Flutter app (this repo)
 | --- | --- |
 | `lib/main.dart` | App shell: auth gate, onboarding gate, 4 tabs |
 | `lib/screens/` | One file per screen: onboarding, login, register, forgot-password, home, map, guardians, profile |
-| `lib/services/` | Supabase auth, API client, SOS, places, journeys, location, recording, guardians, route-card cache |
+| `lib/services/` | Supabase auth, API client, SOS, places, journeys, location, recording (stub — records nothing), guardians, route-card cache |
 | `lib/models/` | `SafePlace`, `Journey` |
 | `lib/utils/format.dart` | Pure geo math + formatting (haversine, decimation, durations) |
 | `lib/widgets/` | SOS dialog, journey card, Turnstile widget |
@@ -112,8 +114,10 @@ These are info-level only: 0 errors, 0 warnings.
 
 ## Screenshots
 
-TODO — add screenshots of Home (SOS), Map, Guardians, Profile
-once the app is running on a device.
+TODO — capture during the real-device test session (simulated
+demo, never a real emergency): Home (SOS), Map, Guardians,
+Profile, plus a short screen recording of the verified test flow.
+Until then there are no device screenshots and none are faked.
 
 ## What is verified vs not verified
 
@@ -124,8 +128,8 @@ Verified in this repo (Flutter 3.50.2, Dart 3.14.2, on this VM):
   imports — a separate migration decision, not fixed here).
 - `flutter test` — 63/63 pass, no keys or network.
 - `flutter build web` — succeeds (`build/web`, 7 Dec 2026). Web is
-  not a delivery target; device features (GPS, recording, secure
-  storage) are unproven on web.
+  not a delivery target; device features (GPS, secure storage)
+  are unproven on web. Recording is a stub on every platform.
 - Unit-covered behaviour: haversine distances, coordinate
   decimation, duration/distance formatting, `SafePlace` category
   mapping from both backends, the 80 m/min walk-time floor
@@ -155,7 +159,19 @@ Parity fixes, 7 Dec 2026 (all six blockers from the parity check):
 
 Not verified — needs a real device + the owner's steps:
 
-- SOS end-to-end (Telegram/SMS delivery, recording) — not
-  device-proven from this Flutter build.
+- SOS end-to-end (Telegram delivery) — not device-proven from
+  this Flutter build.
+- SMS delivery is blocked: no SMS gateway phone is linked, so the
+  backend sends no SMS (guardian/signup SMS codes cannot arrive
+  either). Telegram is the only live alert channel. The in-app
+  "Send via SMS" fallback opens the phone's own SMS app — that is
+  the user's device sending, not SafeLife.
+- SOS recording is not implemented: `StubRecordingService`
+  records no audio and nothing is uploaded.
+- "Safe places" are nearby public places from Google Places /
+  OpenStreetMap data (the map HUD shows the source, and CACHED
+  when the backend served a cached result). They can be closed,
+  moved, or stale; the app does not guarantee any place is safe
+  and the user chooses where to go.
 - GPS, permissions, and background location on a phone.
 - The CI-built APK installing and running (no device on this VM).
