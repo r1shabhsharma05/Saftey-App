@@ -22,7 +22,7 @@ import VortexCanvas from "@/components/VortexCanvas";
 const RELEASES_URL =
   "https://github.com/r1shabhsharma05/Saftey-App/releases";
 const APK_URL =
-  "https://github.com/r1shabhsharma05/Saftey-App/releases/download/apk-1/app-arm64-v8a-release.apk";
+  "/safelife.apk";
 const WEB_APP_URL = "https://safelife-ai.vercel.app";
 const REPO_URL = "https://github.com/r1shabhsharma05/Saftey-App";
 
