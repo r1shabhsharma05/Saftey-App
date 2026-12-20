@@ -67,5 +67,7 @@ was not copied.
 
 ## Deploy
 
-Not deployed yet. Deploy to Vercel only on Rishabh's word — `npm run build`
-produces a static `dist/` that any static host can serve.
+Deployed on Vercel: https://landing-rosy-delta-55.vercel.app (also the
+repo About homepage). `npm run build` produces a static `dist/` that any
+static host can serve. The DOWNLOAD APK buttons link directly to the
+`apk-1` release asset (`APK_URL` in `landing/src/App.tsx`).

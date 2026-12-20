@@ -11,8 +11,8 @@ import { supabase, AUTH_REDIRECT_URL } from "@/lib/supabase";
 const smoothEase = [0.25, 0.1, 0.25, 1] as const;
 
 const WEB_APP_URL = "https://safelife-ai.vercel.app";
-const RELEASES_URL =
-  "https://github.com/r1shabhsharma05/Saftey-App/releases";
+const APK_URL =
+  "https://github.com/r1shabhsharma05/Saftey-App/releases/download/apk-1/app-arm64-v8a-release.apk";
 const REPO_URL = "https://github.com/r1shabhsharma05/Saftey-App";
 
 // GitHub mark — lucide-react no longer ships brand icons.
@@ -56,7 +56,7 @@ const AUTH_LINKS = [
   {
     icon: Download,
     label: "Download the Android APK",
-    href: RELEASES_URL,
+    href: APK_URL,
   },
   {
     icon: GithubIcon,
@@ -376,7 +376,7 @@ export default function AuthWithGlobe({
                   <ArrowRight className="h-4 w-4" />
                 </a>
                 <a
-                  href={RELEASES_URL}
+                  href={APK_URL}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-white/25 text-sm font-semibold text-white transition-colors hover:border-white hover:bg-white hover:text-black"

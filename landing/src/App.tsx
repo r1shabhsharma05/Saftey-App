@@ -21,6 +21,8 @@ import VortexCanvas from "@/components/VortexCanvas";
 
 const RELEASES_URL =
   "https://github.com/r1shabhsharma05/Saftey-App/releases";
+const APK_URL =
+  "https://github.com/r1shabhsharma05/Saftey-App/releases/download/apk-1/app-arm64-v8a-release.apk";
 const WEB_APP_URL = "https://safelife-ai.vercel.app";
 const REPO_URL = "https://github.com/r1shabhsharma05/Saftey-App";
 
@@ -198,7 +200,7 @@ export default function App() {
               Sign in
             </a>
             <a
-              href={RELEASES_URL}
+              href={APK_URL}
               target="_blank"
               rel="noreferrer"
               className="inline-flex h-10 items-center gap-1.5 rounded-full border border-white/25 bg-transparent px-5 text-sm font-semibold tracking-wide text-white transition-colors hover:border-white hover:bg-white hover:text-black"
@@ -267,7 +269,7 @@ export default function App() {
             className="mt-10 flex flex-col items-center gap-4 sm:flex-row"
           >
             <a
-              href={RELEASES_URL}
+              href={APK_URL}
               target="_blank"
               rel="noreferrer"
               className="group inline-flex h-13 items-center gap-2 rounded-full bg-white px-8 py-3.5 text-sm font-bold tracking-wide text-black transition-opacity hover:opacity-90"
@@ -570,7 +572,7 @@ export default function App() {
             ))}
           </ul>
           <a
-            href={RELEASES_URL}
+            href={APK_URL}
             target="_blank"
             rel="noreferrer"
             className="mt-8 inline-flex h-12 w-full items-center justify-center gap-2 rounded-full bg-white text-sm font-bold tracking-wide text-black transition-opacity hover:opacity-90"
@@ -579,7 +581,7 @@ export default function App() {
             DOWNLOAD APK
           </a>
           <p className="mt-3 text-xs text-zinc-500">
-            Flutter APK (apk-1) is on GitHub Releases — the button opens the releases page. Real-phone SOS test still pending.
+            Flutter APK (apk-1) — the button downloads the APK directly. Real-phone SOS test still pending.
           </p>
         </div>
       </section>
